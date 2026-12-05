@@ -112,8 +112,17 @@ impl WebPlayer {
 
 impl eframe::App for WebPlayer {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
-            PhysicalKeys::keep_tab_for_game(raw);
+        if self.game.play_game_input() {
+            if ctx.memory(|m| m.focused().is_none()) {
+                PhysicalKeys::keep_tab_for_game(raw);
+            }
+            // A locked cursor's absolute position does not change. Forward
+            // the relative movement captured by the browser to the camera.
+            let (dx, dy) = rustudio_core::studio_vfs::take_pointer_lock_delta();
+            if dx != 0.0 || dy != 0.0 {
+                let zoom = ctx.zoom_factor().max(0.1);
+                raw.events.push(egui::Event::MouseMoved(egui::vec2(dx / zoom, dy / zoom)));
+            }
         }
         self.game.phys.ingest(raw);
     }
