@@ -1229,12 +1229,16 @@ fn wasm_queue_fetch(
             let result = if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
                 Ok(())
             } else {
-                let local_bytes = if a.version.is_none() && crate::studio_vfs::has_local_rbx_asset(a.id).await {
-                    let url = format!("./rbx-assets/{}.bin", a.id);
-                    crate::studio_vfs::fetch_url_bytes(&url).await.ok()
-                } else {
-                    None
-                };
+                let mut local_bytes = None;
+                if a.version.is_none() {
+                    if let Some(url) = crate::studio_vfs::place_asset_url(a.id).await {
+                        local_bytes = crate::studio_vfs::fetch_url_bytes(&url).await.ok();
+                    }
+                    if local_bytes.is_none() && crate::studio_vfs::has_local_rbx_asset(a.id).await {
+                        let url = format!("./rbx-assets/{}.bin", a.id);
+                        local_bytes = crate::studio_vfs::fetch_url_bytes(&url).await.ok();
+                    }
+                }
                 if let Some(bytes) = local_bytes {
                     crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
                     Ok(())

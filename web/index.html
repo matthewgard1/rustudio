@@ -1867,15 +1867,143 @@
       return false;
     };
 
-    // Start downloading the ~5 MB Studio boot bundle in parallel with WASM,
-    // then immediately prefetch DataModelPatch.rbxm on desktop so real Roblox
-    // CoreScripts are ready before the user taps Play. Mobile skips the 17 MB
-    // DataModelPatch.rbxm by default (decoding it synchronously on Play stalls
-    // mobile CPUs and trips mobile GPU/OOM kills; pass ?core=1 to opt in).
+    const rswUrlParams = new Set(location.search.slice(1).split("&"));
+    let rswPlayOnly = rswUrlParams.has("play=1");
+    let rswPlayerMounted = false;
+    window.__rswStartPlacePlayer = () => {
+      if (rswPlayerMounted) return;
+      rswPlayerMounted = true;
+      rswPlayOnly = true;
+      document.title = "Rustudio Player";
+      const query = new URLSearchParams(location.search);
+      const httpUrl = (value, base) => {
+        const url = new URL(value, base);
+        if (url.protocol !== "https:" && url.protocol !== "http:") {
+          throw new Error("Enter an HTTP or HTTPS URL.");
+        }
+        return url;
+      };
+      const assetSource = query.get("assets");
+      if (assetSource) {
+        window.__rswPlaceAssets = (async () => {
+          const url = httpUrl(assetSource, location.href);
+          const response = await fetch(url);
+          if (!response.ok) throw new Error(`Asset manifest returned HTTP ${response.status}.`);
+          const manifest = await response.json();
+          if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+            throw new Error("Expected a JSON object mapping asset IDs to URLs.");
+          }
+          const index = Object.create(null);
+          for (const [id, value] of Object.entries(manifest)) {
+            if (!/^\d+$/.test(id) || typeof value !== "string" || !value.trim()) {
+              throw new Error("Asset manifest entries must map numeric IDs to URLs.");
+            }
+            index[id] = httpUrl(value, response.url || url.href).href;
+          }
+          return index;
+        })().catch((error) => {
+          console.warn("Could not read the place asset manifest.", error.message);
+          return Object.create(null);
+        });
+      }
+      const mount = () => {
+        const player = document.getElementById("rsw_player");
+        const canvas = document.getElementById("rustudio_canvas");
+        const input = document.getElementById("rsw_player_file");
+        const message = document.getElementById("rsw_player_message");
+        const loading = document.getElementById("rsw_player_loading");
+        const urlForm = document.getElementById("rsw_player_url_form");
+        const ready = new Promise((resolve) => {
+          const overlay = document.getElementById("loading_overlay");
+          if (!overlay) {
+            resolve();
+            return;
+          }
+          const observer = new MutationObserver(() => {
+            if (overlay.isConnected) return;
+            observer.disconnect();
+            resolve();
+          });
+          observer.observe(document.body, { childList: true });
+        });
+        let pendingUrl = null;
+        const dropOnCanvas = (file) => {
+          if (!file) return;
+          const transfer = new DataTransfer();
+          transfer.items.add(file);
+          canvas.dispatchEvent(new DragEvent("drop", { dataTransfer: transfer, cancelable: true }));
+        };
+        const cancelUrl = () => {
+          if (!pendingUrl) return;
+          pendingUrl.abort();
+          pendingUrl = null;
+          loading.textContent = "";
+        };
+        const loadUrl = async (source) => {
+          cancelUrl();
+          const operation = new AbortController();
+          pendingUrl = operation;
+          message.textContent = "";
+          loading.textContent = "Loading place…";
+          try {
+            const url = httpUrl(source, location.href);
+            const response = await fetch(url, { signal: operation.signal });
+            if (!response.ok) throw new Error(`The place URL returned HTTP ${response.status}.`);
+            const blob = await response.blob();
+            await ready;
+            if (operation.signal.aborted) return;
+            const basename = decodeURIComponent(url.pathname.split("/").pop());
+            const filename = /\.rbxlx?$/i.test(basename) ? basename : "place.rbxl";
+            pendingUrl = null;
+            loading.textContent = "";
+            dropOnCanvas(new File([blob], filename));
+          } catch (error) {
+            if (operation.signal.aborted) return;
+            pendingUrl = null;
+            loading.textContent = "";
+            message.textContent = error instanceof TypeError
+              ? "Could not load the URL. Check the address and browser access, or open a local file."
+              : error.message;
+          }
+        };
+        canvas.addEventListener("drop", cancelUrl, { capture: true });
+        document.getElementById("rsw_player_open").addEventListener("click", () => input.click());
+        input.addEventListener("change", () => {
+          dropOnCanvas(input.files[0]);
+          input.value = "";
+        });
+        player.addEventListener("dragover", (event) => event.preventDefault());
+        player.addEventListener("drop", (event) => {
+          event.preventDefault();
+          dropOnCanvas(event.dataTransfer.files[0]);
+        });
+        urlForm.addEventListener("submit", (event) => {
+          event.preventDefault();
+          const source = document.getElementById("rsw_player_url").value.trim();
+          if (source) loadUrl(source);
+        });
+        document.getElementById("rsw_player_dismiss").addEventListener("click", () => {
+          message.textContent = "";
+          canvas.focus();
+        });
+        player.hidden = false;
+        const source = query.get("src");
+        if (source) loadUrl(source);
+      };
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", mount, { once: true });
+      } else {
+        mount();
+      }
+    };
+    if (rswPlayOnly) window.__rswStartPlacePlayer();
+
+    // Fetch the boot pack in parallel with WASM. Prefetch the real Roblox
+    // CoreScripts in the desktop editor, and opt in elsewhere with core=1.
     window.__rswBootPack = fetch("./studio-boot.pack.gz")
       .then((r) => (r.ok ? r.arrayBuffer() : null))
       .catch(() => null);
-    if ((!window.__rswIsMobile() || location.search.includes("core=1")) && !location.search.includes("nocore=1")) {
+    window.__rswPrefetchCorePatch = () => {
       window.__rswCorePatch = window.__rswBootPack.then((boot) =>
         boot
           ? fetch("./DataModelPatch.rbxm")
@@ -1883,7 +2011,7 @@
               .catch(() => null)
           : null
       );
-    }
+    };
 
     // Suppress native browser context menu on touch long-press over the canvas.
     window.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -1902,6 +2030,7 @@
       rswShortcutRecording = !!active;
     };
     window.addEventListener("keydown", (e) => {
+      if (rswPlayOnly) return;
       const k = (e.key || "").toLowerCase();
       const hasCtrl = !!(e.ctrlKey || e.metaKey);
       const isFnKey = /^f([1-9]|1[01])$/.test(k);
@@ -2364,6 +2493,70 @@
       height: 100%;
       touch-action: none;
     }
+    #rsw_player_picker {
+      position: fixed;
+      inset: 50% 1rem auto;
+      transform: translateY(-50%);
+      text-align: center;
+      pointer-events: none;
+    }
+    #rsw_player_picker h1 { margin: 0 0 10px; font-size: 24px; }
+    #rsw_player_picker p { margin: 0 0 18px; color: #aeb9cd; }
+    #rsw_player_picker details {
+      width: fit-content;
+      max-width: 100%;
+      margin: 14px auto 0;
+      pointer-events: auto;
+    }
+    #rsw_player_picker summary { cursor: pointer; }
+    #rsw_player_url_form {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    #rsw_player_url {
+      max-width: 100%;
+      padding: 8px;
+      color: inherit;
+      background: #20242c;
+      border: 1px solid #566781;
+      border-radius: 6px;
+      font: inherit;
+      user-select: text;
+      touch-action: auto;
+    }
+    #rsw_player_picker #rsw_player_loading { margin: 14px 0 0; }
+    #rsw_player_loading:empty { display: none; }
+    #rsw_player button {
+      pointer-events: auto;
+      cursor: pointer;
+      color: inherit;
+      background: #283243;
+      border: 1px solid #566781;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font: inherit;
+    }
+    #rsw_player button:hover, #rsw_player button:focus-visible { background: #344563; }
+    #rsw_player_notice {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      width: max-content;
+      max-width: calc(100% - 2rem);
+      padding: 10px 12px;
+      border: 1px solid #8a363c;
+      border-radius: 6px;
+      background: #281c1e;
+      color: #f6d4d6;
+    }
+    #rsw_player_notice:has(#rsw_player_message:empty) { display: none; }
     #loading_overlay {
       position: fixed;
       inset: 0;
@@ -2504,6 +2697,26 @@
 </head>
 <body>
   <canvas id="rustudio_canvas"></canvas>
+  <div id="rsw_player" hidden>
+    <section id="rsw_player_picker" aria-labelledby="rsw_player_title">
+      <h1 id="rsw_player_title">Rustudio Player</h1>
+      <p>Drop a Roblox place file (.rbxl or .rbxlx).</p>
+      <input id="rsw_player_file" type="file" accept=".rbxl,.rbxlx" hidden />
+      <button id="rsw_player_open" type="button">Open place</button>
+      <details>
+        <summary>Open a URL</summary>
+        <form id="rsw_player_url_form">
+          <input id="rsw_player_url" type="text" inputmode="url" aria-label="Place URL" placeholder="Place URL" required />
+          <button type="submit">Play URL</button>
+        </form>
+      </details>
+      <p id="rsw_player_loading" role="status"></p>
+    </section>
+    <div id="rsw_player_notice">
+      <span id="rsw_player_message" role="status"></span>
+      <button id="rsw_player_dismiss" type="button">Dismiss</button>
+    </div>
+  </div>
   <div id="loading_overlay">
     <div class="spinner"></div>
     <div><strong>Loading Rustudio Web…</strong></div>

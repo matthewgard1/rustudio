@@ -1,0 +1,177 @@
+//! Browser host for the standalone game's viewport and input.
+
+use std::sync::mpsc::{self, Receiver};
+
+use rustudio_core::{doc::Document, time::Instant};
+use rustudio_engine::{runtime::RunMode, theme};
+use rustudio_player::{
+    game::{Game, build_demo_parts},
+    keys::PhysicalKeys,
+};
+use wasm_bindgen::JsCast as _;
+
+pub struct WebPlayer {
+    game: Game,
+    pending_file: Option<Receiver<Result<Document, String>>>,
+    start_demo: bool,
+    last_frame: Instant,
+    started: Instant,
+}
+
+impl WebPlayer {
+    pub fn new(cc: &eframe::CreationContext<'_>, demo: bool, castle: bool) -> Self {
+        rustudio_engine::ti::install(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx);
+        let mut game = Game::new(cc.wgpu_render_state.clone());
+        if demo || castle {
+            let castle = castle
+                .then(|| rustudio_core::assets::read_studio_file("templates/castle.rbxl"))
+                .flatten()
+                .and_then(|bytes| Document::from_place_bytes(&bytes, "Castle".into()).ok());
+            if let Some(doc) = castle {
+                game.doc = doc;
+            } else {
+                build_demo_parts(&mut game.doc);
+            }
+        }
+        let started = Instant::now();
+        Self {
+            game,
+            pending_file: None,
+            start_demo: demo || castle,
+            last_frame: started,
+            started,
+        }
+    }
+
+    fn poll_place(&mut self, ctx: &egui::Context) -> Option<Document> {
+        if let Some(file) = ctx.input(|i| i.raw.dropped_files.first().cloned()) {
+            let (tx, rx) = mpsc::channel();
+            self.pending_file = Some(rx);
+            let ctx = ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let name = file
+                    .path()
+                    .file_name()
+                    .map(|part| part.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "place.rbxl".into());
+                let lower = name.to_ascii_lowercase();
+                let result = if lower.ends_with(".rbxl") || lower.ends_with(".rbxlx") {
+                    match file.bytes_async().await {
+                        Ok(bytes) => {
+                            Document::from_place_bytes(&bytes, name.clone()).map_err(|e| {
+                                log::warn!("Could not open {name}: {e}");
+                                format!("Could not read {name} as a Roblox place.")
+                            })
+                        }
+                        Err(_) => Err(format!("Could not read {name}.")),
+                    }
+                } else {
+                    Err("Choose a Roblox place file (.rbxl or .rbxlx).".into())
+                };
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        }
+        let result = self.pending_file.as_ref()?.try_recv().ok()?;
+        self.pending_file = None;
+        match result {
+            Ok(doc) => Some(doc),
+            Err(message) => {
+                player_message(&message);
+                None
+            }
+        }
+    }
+
+    fn start_play(&mut self) {
+        self.game.start_play(RunMode::Play, &mut (), false, None);
+        let playing = self.game.is_playing();
+        if let Some(picker) = player_element("rsw_player_picker") {
+            let _ = picker.toggle_attribute_with_force("hidden", playing);
+        }
+        if playing {
+            if let Some(canvas) = player_element("rustudio_canvas")
+                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                let _ = canvas.focus();
+            }
+            player_message("");
+        } else {
+            player_message("Could not start the game.");
+        }
+    }
+}
+
+impl eframe::App for WebPlayer {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
+            PhysicalKeys::keep_tab_for_game(raw);
+        }
+        self.game.phys.ingest(raw);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        rustudio_core::sim_clock::advance();
+        self.game.frame_no += 1;
+        self.game.poll_assets();
+
+        let new_place = self.poll_place(&ctx);
+        if self.game.is_playing() && new_place.is_none() {
+            self.game
+                .play_tick(&ctx, self.game.play_step(dt), &mut (), true, false);
+            self.game.game_keys(&ctx, true);
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::bg()))
+            .show(ui, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                self.game.viewport_rect = rect;
+                self.game.view_panel = rect;
+                if let Some(doc) = new_place {
+                    if self.game.is_playing() {
+                        self.game.stop_play(&mut ());
+                    }
+                    log::info!(
+                        "Opened {} ({} instances)",
+                        doc.title,
+                        doc.dom.descendants().count()
+                    );
+                    self.game.doc = doc;
+                    self.game.scene = Default::default();
+                    if !self.game.use_saved_camera() {
+                        self.game.frame_all();
+                    }
+                    self.start_play();
+                } else if std::mem::take(&mut self.start_demo) {
+                    self.game.frame_all();
+                    self.start_play();
+                }
+                if self.game.is_playing() {
+                    self.game.player_viewport(ui, self.started);
+                    rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(
+                        &ctx, rect,
+                    );
+                }
+            });
+
+        if self.game.is_playing() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn player_element(id: &str) -> Option<web_sys::Element> {
+    web_sys::window()?.document()?.get_element_by_id(id)
+}
+
+fn player_message(message: &str) {
+    if let Some(status) = player_element("rsw_player_message") {
+        status.set_text_content(Some(message));
+    }
+}

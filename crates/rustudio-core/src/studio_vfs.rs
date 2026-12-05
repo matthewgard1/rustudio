@@ -583,6 +583,17 @@ pub fn trim_rbx_assets(max_bytes: usize) {
     }
 }
 
+/// Resolves an unversioned place asset against the browser player's manifest.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn place_asset_url(id: u64) -> Option<String> {
+    use wasm_bindgen::JsCast as _;
+    let window = web_sys::window()?;
+    let manifest = js_sys::Reflect::get(&window, &"__rswPlaceAssets".into())
+        .ok()?.dyn_into::<js_sys::Promise>().ok()?;
+    let index = wasm_bindgen_futures::JsFuture::from(manifest).await.ok()?;
+    js_sys::Reflect::get(&index, &id.to_string().into()).ok()?.as_string()
+}
+
 /// Returns whether `./rbx-assets/<id>.bin` is served by the current web host.
 ///
 /// Queries `./rbx-assets/index.json` at most once per session (coalescing

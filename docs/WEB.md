@@ -17,6 +17,40 @@ cd rustudio-web
 
 On first run, `./start.sh` downloads Roblox Studio's built-in content directly from Roblox's CDN (`setup.rbxcdn.com`) into `./studio-packs/` (no Roblox assets are committed to git or shipped in GitHub Releases) and starts `scripts/serve-web.mjs` on `http://127.0.0.1:8088`.
 
+## Play a local place
+
+Open `http://127.0.0.1:8088/?play=1` and drop an `.rbxl` or `.rbxlx` file onto the page, or choose **Open place**. The file is read in the browser and the game starts automatically. To switch places, drop another file or reload to use the picker again. Assets referenced by ID can still require network requests.
+
+Player mode uses Rustudio's standalone gameplay viewport. It loads the boot pack and skips the larger Studio and Roblox CoreGui packs by default. Add `&extra=1` for additional stock assets or `&core=1` for Roblox CoreScripts. To check the player without a local file, use `?play=1&place=demo`.
+
+## Embed a player panel
+
+Use an iframe pointing to the hosted player. Put a place next to the player's `index.html` to use a relative `src`, or pass an absolute HTTP(S) URL. The relative path resolves from the player page.
+
+```html
+<iframe
+  title="Play my Roblox place"
+  src="https://player.example.com/?play=1&amp;src=./scene.rbxl"
+  style="width: 100%; aspect-ratio: 16 / 9; border: 0"
+  allowfullscreen
+></iframe>
+```
+
+Omit `src` from the player query to show **Open place**, drag and drop, and **Open a URL**. The same controls are available if a preloaded URL fails. For an absolute URL on another origin, the file host must allow the player origin through CORS. URL-encode a file URL that includes its own query string.
+
+## Supply place assets
+
+Pass `assets=./assets.json` in the player query to point at a static file or a JSON endpoint. Map the numeric IDs used by `rbxassetid://` references to files containing the asset bytes.
+
+```json
+{
+  "123456789": "./textures/banner.png",
+  "987654321": "./meshes/gate.mesh"
+}
+```
+
+Asset URLs resolve relative to the manifest. The player fetches them on demand and falls back to its normal Roblox asset lookup when a file is missing. The manifest and files can live on another origin with CORS enabled. You can combine both inputs with `?play=1&src=./scene.rbxl&assets=./assets.json`.
+
 ## Building from Source
 
 Building Luau for `wasm32-unknown-unknown` requires [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases) installed at `~/.local/wasi-sdk` (or `WASI_SDK_PATH`).
@@ -34,6 +68,23 @@ scripts/build-web-release.sh
 # Serve locally on http://127.0.0.1:8088
 node scripts/serve-web.mjs
 ```
+
+If the system clang cannot compile for WebAssembly on macOS, use the WASI SDK's compiler and archiver.
+
+```bash
+export CC_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/clang"
+export AR_wasm32_unknown_unknown="$WASI_SDK_PATH/bin/llvm-ar"
+```
+
+Use `scripts/build-web-fast.sh` for a quicker local iteration.
+
+### Build the player without the editor
+
+```bash
+RUSTUDIO_WEB_PLAYER_ONLY=1 scripts/build-web-release.sh
+```
+
+This build omits the editor crate from the WebAssembly binary and serves the player at `/`. For a fast player build, use `trunk build --cargo-profile web-fast --no-default-features`.
 
 ## Sign-in Modes
 

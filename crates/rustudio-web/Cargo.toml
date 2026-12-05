@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["editor"]
+editor = ["dep:rustudio"]
+
 [dependencies]
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "links"] }
 egui = "0.36"
@@ -16,7 +20,6 @@ rfd = "0.15"
 rustudio-core = { path = "../rustudio-core" }
 rustudio-engine = { path = "../rustudio-engine" }
 rustudio-render = { path = "../rustudio-render" }
-rustudio = { path = "../..", default-features = false, features = ["web-editor"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
@@ -24,7 +27,9 @@ eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayl
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1"
 js-sys = "0.3"
+rustudio = { path = "../..", default-features = false, features = ["web-editor"], optional = true }
+rustudio-player = { path = "../rustudio-player" }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Document", "Element", "HtmlCanvasElement", "Navigator", "Node", "Performance", "Window"] }
+web-sys = { version = "0.3", features = ["Document", "Element", "HtmlCanvasElement", "HtmlElement", "Navigator", "Node", "Performance", "Window"] }
 web-time = "1"

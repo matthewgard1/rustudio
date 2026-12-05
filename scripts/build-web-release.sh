@@ -3,7 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/bin:$PATH"
 
-trunk build --release
+rust_flags=()
+if [[ "${RUSTUDIO_WEB_PLAYER_ONLY:-0}" == 1 ]]; then
+  rust_flags+=(--no-default-features)
+  export CARGO_PROFILE_RELEASE_WEB_OPT_LEVEL="${CARGO_PROFILE_RELEASE_WEB_OPT_LEVEL:-s}"
+fi
+trunk build --release "${rust_flags[@]}"
 
 # Pre-compress WASM, JS, and HTML in parallel for instant Brotli / Gzip delivery
 pids=()

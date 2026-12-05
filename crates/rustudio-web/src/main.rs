@@ -5,6 +5,9 @@
 //! `cargo check --workspace` and local UI iteration work seamlessly.
 
 #[cfg(target_arch = "wasm32")]
+mod player;
+
+#[cfg(target_arch = "wasm32")]
 static WASM_MAIN_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -87,15 +90,38 @@ fn main() {
     let search_str = web_sys::window()
         .and_then(|w| w.location().search().ok())
         .unwrap_or_default();
+    let has_param = |param| search_str.trim_start_matches('?').split('&').any(|value| value == param);
+    let play_only = !cfg!(feature = "editor") || has_param("play=1");
+    let demo = has_param("place=demo");
+    let castle = has_param("place=castle");
     if search_str.trim_start_matches('?').split('&').any(|p| p == "perf=1" || p == "perf=true") {
         rustudio_core::load_trace::set_web_perf(true);
     }
-    let is_mobile_boot = web_sys::window()
+    let detect_mobile = web_sys::window()
         .and_then(|w| js_sys::Reflect::get(&w, &"__rswIsMobile".into()).ok())
         .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
         .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let is_mobile_boot = has_param("mobile=1") || has_param("mobile=true")
+        || (detect_mobile && !has_param("mobile=0") && !has_param("mobile=false"));
+    let will_load_extra = (!is_mobile_boot && !play_only) || has_param("extra=1");
+    let will_load_core = ((!is_mobile_boot && !play_only) || has_param("core=1")) && !has_param("nocore=1");
+    if let Some(window) = web_sys::window() {
+        let call = |name: &str| {
+            if let Ok(function) = js_sys::Reflect::get(&window, &name.into())
+                .and_then(|value| value.dyn_into::<js_sys::Function>())
+            {
+                let _ = function.call0(&wasm_bindgen::JsValue::NULL);
+            }
+        };
+        if play_only {
+            call("__rswStartPlacePlayer");
+        }
+        if will_load_core {
+            call("__rswPrefetchCorePatch");
+        }
+    }
     let max_tex_override: Option<u32> = search_str
         .trim_start_matches('?')
         .split('&')
@@ -163,7 +189,7 @@ fn main() {
         });
     }
 
-    wasm_bindgen_futures::spawn_local(async {
+    wasm_bindgen_futures::spawn_local(async move {
         let document = web_sys::window()
             .expect("no browser window")
             .document()
@@ -200,25 +226,14 @@ fn main() {
             .dyn_into::<web_sys::HtmlCanvasElement>()
             .expect("#rustudio_canvas is not an HtmlCanvasElement");
 
-        rustudio::studio_settings::init(true);
+        #[cfg(feature = "editor")]
+        if !play_only {
+            rustudio::studio_settings::init(true);
+        }
         rustudio_core::rustudio_settings::init(true);
-        let search = web_sys::window()
-            .and_then(|w| w.location().search().ok())
-            .unwrap_or_default();
-        let open_demo = search.contains("place=castle") || search.contains("place=demo");
-        // On mobile browsers (e.g. iPhone Safari with a strict ~1 GB
-        // WebContent Jetsam memory limit), skip auto-loading the
-        // 41 MB uncompressed extra pack unless `?extra=1` is passed.
-        let is_mobile = web_sys::window()
-            .and_then(|w| js_sys::Reflect::get(&w, &"__rswIsMobile".into()).ok())
-            .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
-            .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let force_extra = search.contains("extra=1");
-        let force_core = search.contains("core=1");
-        let will_load_extra = !is_mobile || force_extra;
-        let will_load_core = (!is_mobile || force_core) && !search.contains("nocore=1");
+        if play_only {
+            rustudio_core::rustudio_settings::set_mobile_ui(is_mobile_boot);
+        }
         // Mark background packs as in-flight BEFORE starting eframe so frame 1
         // treats not-yet-loaded `rbxasset://` textures/sounds as Pending instead
         // of permanently caching them as failed.
@@ -233,7 +248,13 @@ fn main() {
             .start(
                 canvas,
                 web_options,
-                Box::new(move |cc| Ok(Box::new(rustudio::app::RustudioApp::new_web(cc, open_demo)))),
+                Box::new(move |cc| {
+                    #[cfg(feature = "editor")]
+                    if !play_only {
+                        return Ok(Box::new(rustudio::app::RustudioApp::new_web(cc, demo || castle)));
+                    }
+                    Ok(Box::new(player::WebPlayer::new(cc, demo, castle)))
+                }),
             )
             .await;
 
@@ -276,16 +297,16 @@ fn main() {
                         rustudio_core::studio_vfs::end_bg_load();
                     });
                 } else {
-                    log::info!("mobile_ctx: skipped 41MB studio-extra preload to stay under iOS Safari memory limit");
+                    log::info!("Skipping optional Studio content (add extra=1 to preload it)");
                 }
                 // Load Roblox's real CoreGui UI sprites + DataModelPatch.rbxm sequentially
                 // in the background on desktop so Play Mode runs the real latest Roblox Chrome
                 // Unibar, ExperienceChat, SettingsHub Pause Menu, PlayerList Leaderboard, and
                 // Backpack without overlapping their peak WASM allocations at boot.
-                // On mobile browsers, skip by default (decoding the 17 MB DataModelPatch.rbxm
+                // In player mode and on mobile browsers, skip by default (decoding the 17 MB DataModelPatch.rbxm
                 // on Play stalls single-threaded mobile WASM for 30+ seconds and trips Android
                 // WebGPU device-lost / iOS Jetsam OOM kills; Rustudio's built-in CoreGui runs
-                // instantaneously instead). Pass `?core=1` on mobile to opt back in.
+                // instantaneously instead). Pass `core=1` to opt back in.
                 if will_load_core {
                     wasm_bindgen_futures::spawn_local(async move {
                         let loaded_local_ui = if !use_cdn_packs {
@@ -355,7 +376,7 @@ fn main() {
                             Err(e) => log::warn!("DataModelPatch.rbxm fetch failed: {e}"),
                         }
                     });
-                } else if is_mobile {
+                } else if is_mobile_boot {
                     log::info!("mobile_ctx: skipped CoreGui DataModelPatch.rbxm on mobile (using lightweight built-in CoreGui; pass ?core=1 to opt in)");
                 }
             }
