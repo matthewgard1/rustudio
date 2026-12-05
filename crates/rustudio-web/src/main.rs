@@ -217,6 +217,13 @@ fn main() {
                 }
             }
         }
+        if play_only {
+            match rustudio_core::studio_vfs::cdn::load_player_scripts_from_cdn().await {
+                Ok(n) if n > 0 => log::info!("Loaded default player scripts ({n} files)"),
+                Ok(_) => {}
+                Err(error) => log::warn!("Default player scripts unavailable: {error}"),
+            }
+        }
         if let Some(sub) = document.query_selector("#loading_overlay .subtitle").ok().flatten() {
             sub.set_text_content(Some("Initializing WebGPU / WebGL2…"));
         }

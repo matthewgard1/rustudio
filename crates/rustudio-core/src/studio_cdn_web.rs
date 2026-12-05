@@ -274,6 +274,19 @@ pub async fn load_boot_from_cdn() -> Result<usize, String> {
     Ok(total)
 }
 
+/// The built-in camera and controls must be installed before Play starts.
+pub async fn load_player_scripts_from_cdn() -> Result<usize, String> {
+    if super::read_studio("ExtraContent/scripts/PlayerScripts/PlayerScripts.rbxp").is_some()
+        && super::read_studio("ExtraContent/scripts/PlayerScripts/StarterPlayerScripts/PlayerModule.module.lua").is_some()
+    {
+        return Ok(0);
+    }
+    let ver = studio_version().await?;
+    install_cdn_zip(&ver, "extracontent-scripts.zip", "ExtraContent/scripts", |name| {
+        name.trim_start_matches('/').split('/').next().is_some_and(|dir| dir.eq_ignore_ascii_case("PlayerScripts"))
+    }).await
+}
+
 /// Stage 2 (background): remaining Studio textures, SVG icons, PlayerScripts,
 /// models/configs, and classic death sound (`uuhhh.mp3`).
 pub async fn load_extra_from_cdn() -> Result<usize, String> {

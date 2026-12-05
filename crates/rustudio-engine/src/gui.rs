@@ -2170,45 +2170,55 @@ fn face_file(
 pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
     static FONTS: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
     FONTS.get_or_init(|| {
-        let content = rustudio_core::assets::content_dir().join("fonts");
-        let mut files: Vec<std::path::PathBuf> = [
+        let base = [
             "BuilderSans-Regular.otf",
             "SourceSansPro-Regular.ttf",
             "RobloxEmoji.ttf",
             "TwemojiMozilla.ttf",
             "Arimo-Regular.ttf",
-        ]
-        .iter()
-        .map(|f| content.join(f))
-        .collect();
-        let mut scripts: Vec<std::path::PathBuf> = std::fs::read_dir(&content)
-            .map(|d| {
-                d.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("NotoSans") || n.starts_with("NotoNaskh"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        scripts.sort();
-        files.extend(scripts);
-        if let Some(studio) = rustudio_core::default_scripts::studio_dir()
-            .or_else(|| rustudio_core::assets::content_dir().parent().map(|p| p.to_path_buf()))
+        ];
+        #[cfg(target_arch = "wasm32")]
         {
-            let cjk = studio.join("PlatformContent/pc/fonts/NotoSansCJKjp-Regular.otf");
-            if cjk.is_file() {
-                files.push(cjk);
-            }
+            // The browser reads its Studio fonts from the mounted CDN bundle.
+            // Guru also supplies symbols such as ★ that the named UI faces lack.
+            return base.into_iter().chain(["Guru-Regular.otf"])
+                .filter_map(|name| rustudio_core::studio_vfs::read_uri(&format!("rbxasset://fonts/{name}")))
+                .map(|b| &*Box::leak(b.as_slice().to_vec().into_boxed_slice()))
+                .collect();
         }
-        files.extend(rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from));
-        files
-            .iter()
-            .filter_map(|p| std::fs::read(p).ok())
-            .map(|b| &*Box::leak(b.into_boxed_slice()))
-            .collect()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let content = rustudio_core::assets::content_dir().join("fonts");
+            let mut files: Vec<std::path::PathBuf> = base.iter().map(|f| content.join(f)).collect();
+            let mut scripts: Vec<std::path::PathBuf> = std::fs::read_dir(&content)
+                .map(|d| {
+                    d.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with("NotoSans") || n.starts_with("NotoNaskh"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            scripts.sort();
+            files.extend(scripts);
+            if let Some(studio) = rustudio_core::default_scripts::studio_dir()
+                .or_else(|| rustudio_core::assets::content_dir().parent().map(|p| p.to_path_buf()))
+            {
+                let cjk = studio.join("PlatformContent/pc/fonts/NotoSansCJKjp-Regular.otf");
+                if cjk.is_file() {
+                    files.push(cjk);
+                }
+            }
+            files.extend(rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from));
+            files
+                .iter()
+                .filter_map(|p| std::fs::read(p).ok())
+                .map(|b| &*Box::leak(b.into_boxed_slice()))
+                .collect()
+        }
     })
 }
 
