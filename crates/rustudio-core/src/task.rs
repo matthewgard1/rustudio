@@ -43,3 +43,25 @@ where
 {
     wasm_bindgen_futures::spawn_local(fut);
 }
+
+/// Dispatches a binary job to the browser host. The completion runs on the
+/// main thread; only the host worker owns the asynchronous job's input.
+#[cfg(target_arch = "wasm32")]
+pub fn dispatch_browser_lighting(input: &[u8], done: impl FnOnce(Option<Vec<u8>>) + 'static) -> bool {
+    use wasm_bindgen::JsCast as _;
+
+    let global = js_sys::global();
+    let Ok(bake) = js_sys::Reflect::get(&global, &"__rswBakeLighting".into())
+        .and_then(|v| v.dyn_into::<js_sys::Function>()) else { return false; };
+    let input = js_sys::Uint8Array::from(input);
+    let Ok(promise) = bake.call1(&global, &input).and_then(|v| v.dyn_into::<js_sys::Promise>()) else {
+        return false;
+    };
+    spawn_local(async move {
+        let result = wasm_bindgen_futures::JsFuture::from(promise).await.ok()
+            .and_then(|v| v.dyn_into::<js_sys::Uint8Array>().ok())
+            .map(|bytes| bytes.to_vec());
+        done(result);
+    });
+    true
+}

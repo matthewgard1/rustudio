@@ -3337,6 +3337,8 @@ pub struct LightingState {
     /// per axis, and whether its faces were looked for.
     pub indoor_irr: [Vec3; 6],
     indoor_tried: bool,
+    #[cfg(target_arch = "wasm32")]
+    indoor_job: Option<std::sync::mpsc::Receiver<Option<SkyCube>>>,
     /// The light particles, beams and trails take (round 26, effects.rs):
     /// this frame's terms, local lights, roof map and light grid.
     pub fx: rustudio_render::effects::SceneLight,
@@ -3348,55 +3350,51 @@ impl Game {
     /// PlatformContent textures/sky/indoor512_*.tex, once. Same face order and
     /// mirroring as the skybox (sync_sky).
     fn sync_indoor(&mut self) {
-        if self.lighting.indoor_tried {
-            return;
-        }
-        let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
-            return;
-        };
-        self.lighting.indoor_tried = true;
-        let mut imgs = Vec::new();
-        for f in ["bk", "dn", "ft", "lf", "rt", "up"] {
-            let id = format!("{}{f}.tex", mech::ENV_INDOOR_FACES);
-            let Some(img) = rustudio_core::assets::read_local_bytes(&id, None)
-                .and_then(|b| rustudio_core::texture::decode(&b).ok())
-            else {
-                return;
-            };
-            imgs.push(img);
-        }
-        let max_indoor = if cfg!(target_arch = "wasm32") { 128 } else { 2048 };
-        let size = imgs.iter().map(|i| i.width.min(i.height)).min().unwrap_or(1).clamp(1, max_indoor);
-        let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
-            if img.width == size && img.height == size {
-                return img.pixels.clone();
-            }
-            let Some(src) = image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone()) else {
-                return vec![0; (size * size * 4) as usize];
-            };
-            image::imageops::resize(&src, size, size, image::imageops::FilterType::Triangle).into_raw()
-        };
-        let flip = |mut px: Vec<u8>| -> Vec<u8> {
-            let s = size as usize;
-            for row in px.chunks_mut(s * 4) {
-                for x in 0..s / 2 {
-                    for c in 0..4 {
-                        row.swap(x * 4 + c, (s - 1 - x) * 4 + c);
-                    }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(rx) = &self.lighting.indoor_job {
+            match rx.try_recv() {
+                Ok(baked) => {
+                    self.lighting.indoor_job = None;
+                    self.apply_indoor(baked);
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.lighting.indoor_job = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-            px
-        };
-        let cube = [
-            flip(fit(&imgs[3])),
-            flip(fit(&imgs[4])),
-            flip(fit(&imgs[5])),
-            flip(fit(&imgs[1])),
-            flip(fit(&imgs[0])),
-            flip(fit(&imgs[2])),
-        ];
-        renderer.set_indoor(&rs.device, &rs.queue, size, &cube);
-        self.lighting.indoor_irr = rustudio_render::lighting::sky_irradiance(&cube, size);
+            return;
+        }
+        if self.lighting.indoor_tried || self.renderer.is_none() || self.render_state.is_none() {
+            return;
+        }
+        self.lighting.indoor_tried = true;
+        let sources = ["bk", "dn", "ft", "lf", "rt", "up"].map(|face| {
+            let id = format!("{}{face}.tex", mech::ENV_INDOOR_FACES);
+            rustudio_core::assets::read_local_bytes(&id, None)
+        });
+        let Some(bytes) = sources.into_iter().collect::<Option<Vec<_>>>() else { return; };
+        let limit = if cfg!(target_arch = "wasm32") { 128 } else { 2048 };
+        #[cfg(target_arch = "wasm32")]
+        {
+            use crate::lighting_bake::{INDOOR, read_bake, request};
+            let input = request(INDOOR, limit, Vec3::ZERO, bytes.iter().map(|b| b.as_slice()));
+            let fallback = bytes.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            if rustudio_core::task::dispatch_browser_lighting(&input, move |baked| {
+                let cube = baked.as_deref().and_then(|b| read_bake(b, INDOOR, limit)).map(|(_, cube)| cube)
+                    .or_else(|| prepare_indoor(&fallback, limit));
+                let _ = tx.send(cube);
+            }) {
+                self.lighting.indoor_job = Some(rx);
+                return;
+            }
+        }
+        self.apply_indoor(prepare_indoor(&bytes, limit));
+    }
+
+    fn apply_indoor(&mut self, baked: Option<SkyCube>) {
+        let (Some(renderer), Some(rs), Some((size, mips, irradiance))) =
+            (self.renderer.as_mut(), self.render_state.as_ref(), baked) else { return; };
+        renderer.set_indoor_mipped(&rs.device, &rs.queue, size, &mips);
+        self.lighting.indoor_irr = irradiance;
     }
 
     /// The skybox: the Sky's six faces (or Studio's default sky), uploaded
@@ -3435,10 +3433,7 @@ impl Game {
             }) {
                 st.sky_turned_at = Some(rustudio_core::sim_clock::now());
                 let (tx, rx) = std::sync::mpsc::channel();
-                let _ = rustudio_core::task::spawn_named("sky-turn", move || {
-                    let sky = turn_sky(&base, orient);
-                    let _ = tx.send(Some((base, orient, sky)));
-                });
+                queue_sky_turn(base, orient, tx);
                 st.sky_job = Some((key, rx));
             }
             return;
@@ -3474,9 +3469,7 @@ impl Game {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let _ = rustudio_core::task::spawn_named("sky-prepare", move || {
-            let _ = tx.send(prepare_sky(&bytes, orient));
-        });
+        queue_sky_prepare(bytes, orient, tx);
         self.lighting.sky_job = Some((key, rx));
     }
 
@@ -4357,7 +4350,7 @@ impl DrawCache {
 }
 
 /// A sky ready for the GPU: face size, the mipped cube, its irradiance.
-type SkyCube = (u32, Vec<u8>, [Vec3; 6]);
+pub(crate) type SkyCube = (u32, Vec<u8>, [Vec3; 6]);
 /// What a sky job sends back: the unturned faces (kept for re-turning),
 /// the orientation it was turned by, and the sky.
 type PreparedSky = (std::sync::Arc<SkyFaces>, Vec3, SkyCube);
@@ -4365,9 +4358,9 @@ type PreparedSky = (std::sync::Arc<SkyFaces>, Vec3, SkyCube);
 /// A skybox's faces before Sky.SkyboxOrientation turns them: square at one
 /// size, in the cube layout rustudio draws (+X, −X, +Y, −Y, +Z, −Z).
 #[derive(Debug, PartialEq)]
-struct SkyFaces {
-    size: u32,
-    cube: [Vec<u8>; 6],
+pub(crate) struct SkyFaces {
+    pub(crate) size: u32,
+    pub(crate) cube: [Vec<u8>; 6],
 }
 
 /// The shortest time between two re-turns of an unchanged sky whose
@@ -4388,10 +4381,58 @@ fn sky_turn_due(shown: Vec3, want: Vec3, job_running: bool, since_last: Option<s
 }
 
 /// The prepared faces turned by `orient`, mipped, with their irradiance.
-fn turn_sky(base: &SkyFaces, orient: Vec3) -> SkyCube {
+pub(crate) fn turn_sky(base: &SkyFaces, orient: Vec3) -> SkyCube {
+    if orient == Vec3::ZERO {
+        return (base.size, rustudio_render::render::cube_mips(base.size, &base.cube),
+            rustudio_render::lighting::sky_irradiance(&base.cube, base.size));
+    }
     let cube = orient_sky(base.cube.clone(), base.size, orient);
     let irr = rustudio_render::lighting::sky_irradiance(&cube, base.size);
     (base.size, rustudio_render::render::cube_mips(base.size, &cube), irr)
+}
+
+fn queue_sky_prepare(bytes: Vec<std::sync::Arc<Vec<u8>>>, orient: Vec3, tx: std::sync::mpsc::Sender<Option<PreparedSky>>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::lighting_bake::{SKY, read_bake, request};
+        let limit = max_sky_size();
+        let input = request(SKY, limit, orient, bytes.iter().map(|b| b.as_slice()));
+        let fallback = bytes.clone();
+        let reply = tx.clone();
+        if rustudio_core::task::dispatch_browser_lighting(&input, move |baked| {
+            let sky = baked.as_deref().and_then(|b| read_bake(b, SKY, limit))
+                .and_then(|(base, cube)| Some((std::sync::Arc::new(base?), orient, cube)))
+                .or_else(|| prepare_sky(&fallback, orient));
+            let _ = reply.send(sky);
+        }) { return; }
+    }
+    let _ = rustudio_core::task::spawn_named("sky-prepare", move || {
+        let _ = tx.send(prepare_sky(&bytes, orient));
+    });
+}
+
+fn queue_sky_turn(base: std::sync::Arc<SkyFaces>, orient: Vec3, tx: std::sync::mpsc::Sender<Option<PreparedSky>>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::lighting_bake::{TURN, read_bake, request};
+        let input = request(TURN, base.size, orient, base.cube.iter().map(Vec::as_slice));
+        let raw = base.clone();
+        let reply = tx.clone();
+        if rustudio_core::task::dispatch_browser_lighting(&input, move |baked| {
+            let cube = baked.as_deref().and_then(|b| read_bake(b, TURN, raw.size))
+                .map(|(_, cube)| cube).unwrap_or_else(|| turn_sky(&raw, orient));
+            let _ = reply.send(Some((raw, orient, cube)));
+        }) { return; }
+    }
+    let _ = rustudio_core::task::spawn_named("sky-turn", move || {
+        let sky = turn_sky(&base, orient);
+        let _ = tx.send(Some((base, orient, sky)));
+    });
+}
+
+fn prepare_indoor(bytes: &[std::sync::Arc<Vec<u8>>], limit: u32) -> Option<SkyCube> {
+    let base = decode_cube_faces(bytes.iter().map(|b| b.as_slice()), limit, false)?;
+    Some(turn_sky(&base, Vec3::ZERO))
 }
 
 /// Decodes the six skybox faces (Bk, Dn, Ft, Lf, Rt, Up) into the cube
@@ -4404,85 +4445,91 @@ fn prepare_sky(bytes: &[std::sync::Arc<Vec<u8>>], orient: Vec3) -> Option<Prepar
 
 /// The six faces decoded, squared and laid out as a cube (unturned).
 fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
-    let mut imgs = Vec::new();
-    for b in bytes {
-        imgs.push(rustudio_core::texture::decode(b).ok()?);
+    decode_cube_faces(bytes.iter().map(|b| b.as_slice()), max_sky_size(), true)
+}
+
+fn max_sky_size() -> u32 {
+    // 256px mobile = 2 MB, 512px desktop = 8 MB of cubemap VRAM.
+    if cfg!(target_arch = "wasm32") {
+        if rustudio_core::rustudio_settings::mobile_ui() { 256 } else { 512 }
+    } else {
+        2048
     }
-        // All faces square at the smallest face's size.
-        // Cap on wasm32 (256px mobile = 2 MB, 512px desktop = 8 MB vs 32 MB cubemap VRAM).
-        let max_sky = if cfg!(target_arch = "wasm32") {
-            if rustudio_core::rustudio_settings::mobile_ui() { 256 } else { 512 }
-        } else {
-            2048
+}
+
+pub(crate) fn decode_cube_faces<'a>(
+    bytes: impl IntoIterator<Item = &'a [u8]>, limit: u32, rotate_poles: bool,
+) -> Option<SkyFaces> {
+    let imgs = bytes.into_iter().map(|b| rustudio_core::texture::decode(b).ok()).collect::<Option<Vec<_>>>()?;
+    if imgs.len() != 6 { return None; }
+    let size = imgs
+        .iter()
+        .map(|i| i.width.min(i.height))
+        .min()
+        .unwrap_or(1)
+        .clamp(1, limit);
+    let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
+        if img.width == size && img.height == size {
+            return img.pixels.clone();
+        }
+        let Some(src) = image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone())
+        else {
+            return vec![255; (size * size * 4) as usize];
         };
-        let size = imgs
-            .iter()
-            .map(|i| i.width.min(i.height))
-            .min()
-            .unwrap_or(1)
-            .clamp(1, max_sky);
-        let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
-            if img.width == size && img.height == size {
-                return img.pixels.clone();
-            }
-            let Some(src) = image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone())
-            else {
-                return vec![255; (size * size * 4) as usize];
-            };
-            image::imageops::resize(&src, size, size, image::imageops::FilterType::Triangle)
-                .into_raw()
-        };
-        // Sky order Bk, Dn, Ft, Lf, Rt, Up → cube +X Lf, −X Rt, +Y Up, −Y Dn, +Z Bk, −Z Ft.
-        // Round 26: Studio's sky is this cube mirrored left to right (x → −x):
-        // looking down its SkyboxDn shows flipped side to side, looking at
-        // SkyboxFt too (tools/fidelity skydown), and at 45° between faces it
-        // matches with Lf and Rt swapped as well. Unmirrored, the Dn face's
-        // brighter edge met the side faces at 45° down as a lighter band
-        // (terrain T9). So each face is flipped horizontally, Rt goes to −X
-        // and Lf to +X.
-        let flip = |mut px: Vec<u8>| -> Vec<u8> {
-            let s = size as usize;
-            for row in px.chunks_mut(s * 4) {
-                for x in 0..s / 2 {
-                    for c in 0..4 {
-                        row.swap(x * 4 + c, (s - 1 - x) * 4 + c);
-                    }
+        image::imageops::resize(&src, size, size, image::imageops::FilterType::Triangle)
+            .into_raw()
+    };
+    // Sky order Bk, Dn, Ft, Lf, Rt, Up → cube +X Lf, −X Rt, +Y Up, −Y Dn, +Z Bk, −Z Ft.
+    // Round 26: Studio's sky is this cube mirrored left to right (x → −x):
+    // looking down its SkyboxDn shows flipped side to side, looking at
+    // SkyboxFt too (tools/fidelity skydown), and at 45° between faces it
+    // matches with Lf and Rt swapped as well. Unmirrored, the Dn face's
+    // brighter edge met the side faces at 45° down as a lighter band
+    // (terrain T9). So each face is flipped horizontally, Rt goes to −X
+    // and Lf to +X.
+    let flip = |mut px: Vec<u8>| -> Vec<u8> {
+        let s = size as usize;
+        for row in px.chunks_mut(s * 4) {
+            for x in 0..s / 2 {
+                for c in 0..4 {
+                    row.swap(x * 4 + c, (s - 1 - x) * 4 + c);
                 }
             }
-            px
-        };
-        // The top face turned 90° clockwise and the bottom 90° counter-clockwise
-        // (2026-11-05, user: both were a quarter turn off Studio's).
-        let rot_cw = |px: Vec<u8>| -> Vec<u8> {
-            let s = size as usize;
-            let mut out = vec![0u8; px.len()];
-            for y in 0..s {
-                for x in 0..s {
-                    let (nx, ny) = (s - 1 - y, x);
-                    out[(ny * s + nx) * 4..(ny * s + nx) * 4 + 4].copy_from_slice(&px[(y * s + x) * 4..(y * s + x) * 4 + 4]);
-                }
+        }
+        px
+    };
+    // The top face turned 90° clockwise and the bottom 90° counter-clockwise
+    // (2026-11-05, user: both were a quarter turn off Studio's).
+    let rot_cw = |px: Vec<u8>| -> Vec<u8> {
+        let s = size as usize;
+        let mut out = vec![0u8; px.len()];
+        for y in 0..s {
+            for x in 0..s {
+                let (nx, ny) = (s - 1 - y, x);
+                out[(ny * s + nx) * 4..(ny * s + nx) * 4 + 4].copy_from_slice(&px[(y * s + x) * 4..(y * s + x) * 4 + 4]);
             }
-            out
-        };
-        let rot_ccw = |px: Vec<u8>| -> Vec<u8> {
-            let s = size as usize;
-            let mut out = vec![0u8; px.len()];
-            for y in 0..s {
-                for x in 0..s {
-                    let (nx, ny) = (y, s - 1 - x);
-                    out[(ny * s + nx) * 4..(ny * s + nx) * 4 + 4].copy_from_slice(&px[(y * s + x) * 4..(y * s + x) * 4 + 4]);
-                }
+        }
+        out
+    };
+    let rot_ccw = |px: Vec<u8>| -> Vec<u8> {
+        let s = size as usize;
+        let mut out = vec![0u8; px.len()];
+        for y in 0..s {
+            for x in 0..s {
+                let (nx, ny) = (y, s - 1 - x);
+                out[(ny * s + nx) * 4..(ny * s + nx) * 4 + 4].copy_from_slice(&px[(y * s + x) * 4..(y * s + x) * 4 + 4]);
             }
-            out
-        };
-        let cube = [
-            flip(fit(&imgs[3])),
-            flip(fit(&imgs[4])),
-            rot_cw(flip(fit(&imgs[5]))),
-            rot_ccw(flip(fit(&imgs[1]))),
-            flip(fit(&imgs[0])),
-            flip(fit(&imgs[2])),
-        ];
+        }
+        out
+    };
+    let cube = [
+        flip(fit(&imgs[3])),
+        flip(fit(&imgs[4])),
+        if rotate_poles { rot_cw(flip(fit(&imgs[5]))) } else { flip(fit(&imgs[5])) },
+        if rotate_poles { rot_ccw(flip(fit(&imgs[1]))) } else { flip(fit(&imgs[1])) },
+        flip(fit(&imgs[0])),
+        flip(fit(&imgs[2])),
+    ];
     Some(SkyFaces { size, cube })
 }
 

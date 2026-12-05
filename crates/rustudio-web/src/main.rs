@@ -46,8 +46,19 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn bake_lighting(bytes: &[u8]) -> Vec<u8> {
+    rustudio_player::lighting_bake::bake_request(bytes).unwrap_or_default()
+}
+
+#[cfg(target_arch = "wasm32")]
 fn main() {
     use wasm_bindgen::JsCast as _;
+
+    if web_sys::window().is_none() {
+        // Workers and the offline baker use the pure Rust lighting export.
+        return;
+    }
 
     // Run C++ static constructors (Luau FFlags, libc++, etc.) exactly once,
     // before marking main started so any ctor clock query returns 0 without

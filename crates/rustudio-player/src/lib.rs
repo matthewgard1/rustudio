@@ -9,6 +9,8 @@ pub mod emote_wheel;
 pub mod game;
 pub mod game_view;
 pub mod keys;
+#[cfg(target_arch = "wasm32")]
+pub mod lighting_bake;
 pub mod luau_eval;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod offscreen;

@@ -5283,7 +5283,11 @@ impl Renderer {
     /// Sets Studio's indoor environment cube (textures/sky/indoor512, faces
     /// in wgpu's cube order like `set_sky`).
     pub fn set_indoor(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: u32, faces: &[Vec<u8>; 6]) {
-        let (_, view) = Self::cube_view(device, queue, size, faces);
+        self.set_indoor_mipped(device, queue, size, &cube_mips(size, faces));
+    }
+
+    pub fn set_indoor_mipped(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: u32, mips: &[u8]) {
+        let (_, view) = Self::cube_view_mipped(device, queue, size, mips);
         self.indoor_view = view;
         // Both probe slots start as this cube (env_probe_gpu fill_default).
         self.probe.fill_default(device, queue, &self.indoor_view, size);
