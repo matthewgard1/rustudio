@@ -19,10 +19,16 @@ pub struct WebPlayer {
 }
 
 impl WebPlayer {
-    pub fn new(cc: &eframe::CreationContext<'_>, demo: bool, castle: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        demo: bool,
+        castle: bool,
+        show_core_gui: bool,
+    ) -> Self {
         rustudio_engine::ti::install(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         let mut game = Game::new(cc.wgpu_render_state.clone());
+        game.show_core_gui = show_core_gui;
         if demo || castle {
             let castle = castle
                 .then(|| rustudio_core::assets::read_studio_file("templates/castle.rbxl"))

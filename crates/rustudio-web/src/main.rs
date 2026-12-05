@@ -91,6 +91,7 @@ fn main() {
         .and_then(|w| w.location().search().ok())
         .unwrap_or_default();
     let has_param = |param| search_str.trim_start_matches('?').split('&').any(|value| value == param);
+    let show_player_core_gui = !has_param("coreui=0");
     let play_only = !cfg!(feature = "editor") || has_param("play=1");
     let demo = has_param("place=demo");
     let castle = has_param("place=castle");
@@ -253,7 +254,7 @@ fn main() {
                     if !play_only {
                         return Ok(Box::new(rustudio::app::RustudioApp::new_web(cc, demo || castle)));
                     }
-                    Ok(Box::new(player::WebPlayer::new(cc, demo, castle)))
+                    Ok(Box::new(player::WebPlayer::new(cc, demo, castle, show_player_core_gui)))
                 }),
             )
             .await;
