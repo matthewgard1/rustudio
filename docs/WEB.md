@@ -23,6 +23,8 @@ Open `http://127.0.0.1:8088/?play=1` and drop an `.rbxl` or `.rbxlx` file onto t
 
 Player mode uses Rustudio's standalone gameplay viewport. It loads the boot pack and skips the larger Studio and Roblox CoreGui packs by default. Add `&extra=1` for additional stock assets or `&core=1` for Roblox CoreScripts. To check the player without a local file, use `?play=1&place=demo`.
 
+When checking HUD text, resize the panel on a high-DPI display and open a screen that adds new text. Both the existing labels and the new ones should stay readable as the font atlas grows.
+
 ## Embed a player panel
 
 Use an iframe pointing to the hosted player. Put a place next to the player's `index.html` to use a relative `src`, or pass an absolute HTTP(S) URL. The relative path resolves from the player page.

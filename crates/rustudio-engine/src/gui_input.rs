@@ -1773,6 +1773,7 @@ impl Gui {
                     // Walking this root may have rasterized new glyphs and grown
                     // the font atlas taller mid-frame: refresh `tess` and rescale
                     // earlier meshes from this frame before tessellating `items`.
+                    let atlas_before_sync = (atlas, atlas_gen);
                     self.sync_midframe_atlas(
                         ctx,
                         ppp_out,
@@ -1783,6 +1784,20 @@ impl Gui {
                         &mut world_parts,
                         &mut surface_jobs,
                     );
+                    if atlas_before_sync != (atlas, atlas_gen) {
+                        // The walk can replay memo items that still hold a tessellation
+                        // from the old atlas. Rescaling drops the shared memo entry,
+                        // but these copies also have to tessellate against the new size.
+                        for item in &mut items {
+                            if item.tess.get().is_some_and(|kept| {
+                                kept.as_ref().is_some_and(|(_, mesh)| {
+                                    mesh.texture_id == egui::TextureId::default()
+                                })
+                            }) {
+                                item.tess = Default::default();
+                            }
+                        }
+                    }
                     let _tess = rustudio_core::bench::scope("gui_tessellate");
                     let mut citems = Vec::with_capacity(items.len());
                     for it in &items {
