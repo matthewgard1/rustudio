@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+editor-icons = []
+
 [dependencies]
 rustudio-core = { path = "../rustudio-core" }
 rustudio-physics = { path = "../rustudio-physics" }

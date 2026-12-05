@@ -18,7 +18,7 @@ default-run = "rustudio"
 [features]
 default = ["desktop"]
 desktop = []
-web-editor = []
+web-editor = ["rustudio-engine/editor-icons"]
 
 [dependencies]
 log = "0.4"

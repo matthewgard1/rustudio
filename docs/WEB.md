@@ -86,6 +86,23 @@ RUSTUDIO_WEB_PLAYER_ONLY=1 scripts/build-web-release.sh
 
 This build omits the editor crate from the WebAssembly binary and serves the player at `/`. For a fast player build, use `trunk build --cargo-profile web-fast --no-default-features`.
 
+Build and stage the player boot pack ahead of time. Pass `--studio-dir "$RUSTUDIO_STUDIO_DIR"` to use an existing Studio installation.
+
+```bash
+python3 scripts/build-web-bundle.py --player-only --fetch --out-dir player-packs
+STUDIO_PACKS_DIR=player-packs node scripts/serve-web.mjs
+```
+
+The boot pack keeps the default sky, basic materials, game fonts, avatars, and PlayerScripts. The player pack omits the editor view cube and editor reflection metadata.
+
+The player bundles just the Tabler glyphs used by the in-game menu and emote wheel. When those icons change, update `assets/tabler/codepoints-player.txt` and regenerate the subset with FontTools.
+
+```bash
+python3 -m fontTools.subset assets/tabler/tabler-icons.ttf \
+  --unicodes="$(awk '{print "U+" $2}' assets/tabler/codepoints-player.txt | paste -sd, -)" \
+  --output-file=assets/tabler/tabler-icons-player.ttf
+```
+
 ## Sign-in Modes
 
 The Account popover adapts automatically based on where Rustudio Web is hosted:

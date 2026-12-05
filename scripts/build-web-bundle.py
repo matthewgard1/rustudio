@@ -197,7 +197,7 @@ def fetch_studio_content(dest: pathlib.Path, classic_oof_path: pathlib.Path) -> 
             print(f"WARN: could not fetch classic death sound: {exc}", file=sys.stderr)
 
 
-def collect_split_studio_files() -> tuple[dict[str, bytes], dict[str, bytes]]:
+def collect_split_studio_files(player_only: bool = False) -> tuple[dict[str, bytes], dict[str, bytes]]:
     boot: dict[str, bytes] = {}
     extra: dict[str, bytes] = {}
 
@@ -221,9 +221,10 @@ def collect_split_studio_files() -> tuple[dict[str, bytes], dict[str, bytes]]:
                 target[rel] = f.read_bytes()
 
     # ---------- STAGE 1: FRAME-1 BOOT ESSENTIALS (~3-4 MB gz) ----------
-    add_file(boot, "ReflectionMetadata.xml", STUDIO / "ReflectionMetadata.xml")
-    add_tree(boot, "StudioContent/models/ViewSelector")
-    add_tree(boot, "StudioContent/textures/ViewSelector")
+    if not player_only:
+        add_file(boot, "ReflectionMetadata.xml", STUDIO / "ReflectionMetadata.xml")
+        add_tree(boot, "StudioContent/models/ViewSelector")
+        add_tree(boot, "StudioContent/textures/ViewSelector")
 
     # Skybox (sky512 & indoor512), studs, brdfLUT, wangIndex, plastic
     for rel in (
@@ -296,6 +297,9 @@ def collect_split_studio_files() -> tuple[dict[str, bytes], dict[str, bytes]]:
     # Startup template: Roblox Studio's Castle template
     if CASTLE_RBXL.is_file():
         boot["templates/castle.rbxl"] = CASTLE_RBXL.read_bytes()
+
+    if player_only:
+        return boot, extra
 
     # ---------- STAGE 2: BACKGROUND EXTRA STUDIO ASSETS ----------
     add_tree(extra, "StudioContent")
@@ -662,6 +666,7 @@ def main() -> None:
         action="store_true",
         help="Regenerate rbx-assets/ PBR material packs even if already present.",
     )
+    ap.add_argument("--player-only", action="store_true", help="Write just the boot pack, leaving out editor assets.")
     args = ap.parse_args()
 
     STUDIO = args.studio_dir.expanduser().resolve()
@@ -676,8 +681,10 @@ def main() -> None:
     if not STUDIO.is_dir():
         sys.exit(f"Studio content dir not found: {STUDIO} (pass --fetch to download from Roblox's CDN)")
 
-    boot, extra = collect_split_studio_files()
+    boot, extra = collect_split_studio_files(player_only=args.player_only)
     write_pack(OUT_BOOT, boot)
+    if args.player_only:
+        return
     write_pack(OUT_EXTRA, extra)
     bundle_core_scripts()
     build_material_packs()

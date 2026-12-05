@@ -1,0 +1,9 @@
+camera ea54
+chevron-down ea5f
+flag eaa6
+help-circle f91d
+mood-happy eaf4
+photo eb0a
+settings eb20
+square eb2c
+users ebf2

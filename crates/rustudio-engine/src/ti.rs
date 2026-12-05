@@ -17,8 +17,23 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use egui::{Align2, Color32, FontFamily, FontId, Painter, Rect};
 
-const OUTLINE: &[u8] = include_bytes!("../../../assets/tabler/tabler-icons.ttf");
-const FILLED: &[u8] = include_bytes!("../../../assets/tabler/tabler-icons-filled.ttf");
+#[cfg(any(not(target_arch = "wasm32"), feature = "editor-icons"))]
+mod bundled {
+    pub const OUTLINE: &[u8] = include_bytes!("../../../assets/tabler/tabler-icons.ttf");
+    pub const FILLED: &[u8] = include_bytes!("../../../assets/tabler/tabler-icons-filled.ttf");
+    pub const OUTLINE_CODEPOINTS: &str = include_str!("../../../assets/tabler/codepoints.txt");
+    pub const FILLED_CODEPOINTS: &str = include_str!("../../../assets/tabler/codepoints-filled.txt");
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "editor-icons")))]
+mod bundled {
+    pub const OUTLINE: &[u8] = include_bytes!("../../../assets/tabler/tabler-icons-player.ttf");
+    pub const FILLED: &[u8] = &[];
+    pub const OUTLINE_CODEPOINTS: &str = include_str!("../../../assets/tabler/codepoints-player.txt");
+    pub const FILLED_CODEPOINTS: &str = "";
+}
+
+use bundled::{FILLED, FILLED_CODEPOINTS, OUTLINE, OUTLINE_CODEPOINTS};
 
 /// Active UI icon & custom icon-font overlay applied by an Icon Pack addon.
 #[derive(Clone, Debug, Default)]
@@ -99,12 +114,12 @@ fn table(text: &'static str) -> HashMap<&'static str, char> {
 
 fn outline() -> &'static HashMap<&'static str, char> {
     static T: OnceLock<HashMap<&'static str, char>> = OnceLock::new();
-    T.get_or_init(|| table(include_str!("../../../assets/tabler/codepoints.txt")))
+    T.get_or_init(|| table(OUTLINE_CODEPOINTS))
 }
 
 fn filled() -> &'static HashMap<&'static str, char> {
     static T: OnceLock<HashMap<&'static str, char>> = OnceLock::new();
-    T.get_or_init(|| table(include_str!("../../../assets/tabler/codepoints-filled.txt")))
+    T.get_or_init(|| table(FILLED_CODEPOINTS))
 }
 
 /// rustudio's own drawn icons (not glyphs). `rs-model`: three coloured
@@ -419,23 +434,25 @@ pub fn bundled_fonts() -> egui::FontDefinitions {
         "tabler".into(),
         Arc::new(egui::FontData::from_static(OUTLINE)),
     );
-    defs.font_data.insert(
-        "tabler-filled".into(),
-        Arc::new(egui::FontData::from_static(FILLED)),
-    );
     defs.families
         .insert(FontFamily::Name("tabler".into()), vec!["tabler".into()]);
-    defs.families.insert(
-        FontFamily::Name("tabler-filled".into()),
-        vec!["tabler-filled".into()],
-    );
     // Custom addon icon font families default to falling back to Tabler.
     defs.families
         .insert(FontFamily::Name("addon-icon".into()), vec!["tabler".into()]);
-    defs.families.insert(
-        FontFamily::Name("addon-icon-filled".into()),
-        vec!["tabler-filled".into()],
-    );
+    if !FILLED.is_empty() {
+        defs.font_data.insert(
+            "tabler-filled".into(),
+            Arc::new(egui::FontData::from_static(FILLED)),
+        );
+        defs.families.insert(
+            FontFamily::Name("tabler-filled".into()),
+            vec!["tabler-filled".into()],
+        );
+        defs.families.insert(
+            FontFamily::Name("addon-icon-filled".into()),
+            vec!["tabler-filled".into()],
+        );
+    }
     defs
 }
 
