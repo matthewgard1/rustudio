@@ -91,6 +91,7 @@ impl WebPlayer {
     }
 
     fn start_play(&mut self) {
+        rustudio_core::assets::set_place_asset_paths(bundle_paths());
         self.game.start_play(RunMode::Play, &mut (), false, None);
         let playing = self.game.is_playing();
         if let Some(picker) = player_element("rsw_player_picker") {
@@ -170,6 +171,29 @@ impl eframe::App for WebPlayer {
             ctx.request_repaint();
         }
     }
+}
+
+/// The host installs a JSON map before dropping the place into this player.
+fn bundle_paths() -> std::collections::HashMap<String, u64> {
+    let Some(window) = web_sys::window() else {
+        return Default::default();
+    };
+    let json = js_sys::Reflect::get(&window, &"__rswPlaceAssetPaths".into())
+        .ok()
+        .and_then(|value| value.as_string());
+    let Some(index) = json
+        .and_then(|text| js_sys::JSON::parse(&text).ok())
+        .and_then(|value| value.dyn_into::<js_sys::Object>().ok())
+    else {
+        return Default::default();
+    };
+    js_sys::Object::entries(&index)
+        .iter()
+        .filter_map(|row| {
+            let entry = row.dyn_into::<js_sys::Array>().ok()?;
+            Some((entry.get(0).as_string()?, entry.get(1).as_string()?.parse().ok()?))
+        })
+        .collect()
 }
 
 fn player_element(id: &str) -> Option<web_sys::Element> {

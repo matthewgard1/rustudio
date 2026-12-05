@@ -276,6 +276,18 @@ pub struct AssetRef {
     pub version: Option<u64>,
 }
 
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static PLACE_ASSET_PATHS: std::cell::RefCell<HashMap<String, u64>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// The current browser player's relative paths, indexed by its manifest IDs.
+#[cfg(target_arch = "wasm32")]
+pub fn set_place_asset_paths(paths: HashMap<String, u64>) {
+    PLACE_ASSET_PATHS.with(|current| current.replace(paths));
+}
+
 /// Parses the asset id forms Roblox content uses.
 pub fn asset_ref(content: &str) -> Option<AssetRef> {
     let s = content.trim();
@@ -305,6 +317,14 @@ pub fn asset_ref(content: &str) -> Option<AssetRef> {
     }
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
         return s.parse().ok().map(|id| AssetRef { id, version: None });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let path = s.strip_prefix("rbxasset://").unwrap_or(s);
+        let path = path.trim_start_matches("./");
+        if let Some(id) = PLACE_ASSET_PATHS.with(|paths| paths.borrow().get(path).copied()) {
+            return Some(AssetRef { id, version: None });
+        }
     }
     if let Some(rest) = s.strip_prefix("rbxasset://") {
         return legacy_content(rest).map(|id| AssetRef { id, version: None });
