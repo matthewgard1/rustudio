@@ -66,9 +66,8 @@ impl RunType {
             RunType::ServerClients => "Server & Clients",
         }
     }
-    /// Server & Clients needs several client processes: not in rustudio yet.
     pub fn available(self) -> bool {
-        self != RunType::ServerClients
+        true
     }
 }
 
@@ -80,9 +79,81 @@ pub struct InsertPopup {
     pub opened_frame: u64,
 }
 
+/// Default presentation for newly opened Client tabs/windows in "Server & Clients" mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum PlayClientOpenMode {
+    /// Separate popped-out OS window per Client (falls back to `Docked` on
+    /// platforms where secondary OS windows aren't supported).
+    #[default]
+    OsWindow,
+    /// Docked as a center tab alongside the Server Viewport.
+    Docked,
+    /// Floating in-app dock window (`egui_dock`) inside the main Studio window.
+    InAppFloating,
+}
+
+impl PlayClientOpenMode {
+    pub const ALL: [PlayClientOpenMode; 3] = [
+        PlayClientOpenMode::OsWindow,
+        PlayClientOpenMode::Docked,
+        PlayClientOpenMode::InAppFloating,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PlayClientOpenMode::OsWindow => "OS Window",
+            PlayClientOpenMode::Docked => "Docked",
+            PlayClientOpenMode::InAppFloating => "In-App Floating",
+        }
+    }
+
+    pub fn os_window_supported() -> bool {
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        {
+            false
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        {
+            !rustudio_core::rustudio_settings::mobile_ui()
+                && !rustudio_core::rustudio_settings::touch_device()
+        }
+    }
+
+    pub fn effective(self, embedded_backend: bool) -> Self {
+        if std::env::var_os("RUSTUDIO_IN_APP_CLIENTS").is_some() {
+            return PlayClientOpenMode::Docked;
+        }
+        if self == PlayClientOpenMode::OsWindow
+            && (!Self::os_window_supported() || embedded_backend)
+        {
+            PlayClientOpenMode::Docked
+        } else {
+            self
+        }
+    }
+}
+
 pub struct UiState {
     pub tab: RibbonTab,
     pub run_type: RunType,
+    /// Number of clients to spawn when `run_type == RunType::ServerClients` (`0..=8`, default `2`).
+    pub server_client_count: u8,
+    /// Where new Client views open by default (`OsWindow`, `Docked`, `InAppFloating`).
+    pub play_client_open_mode: PlayClientOpenMode,
+    /// Whether Server & Client views default to Full Quality (HQ) on start/join.
+    pub play_clients_default_hq: bool,
+    /// Mobile play HUD clients dropdown popover open state.
+    pub mobile_clients_menu_open: bool,
+    /// Pending client disconnect triggered from a `Tab::PlayClient` context menu.
+    pub play_client_disconnect_req: Option<u64>,
+    /// Current frame dt for `Tab::PlayClient` viewport rendering inside `Viewer::ui`.
+    pub play_client_frame_dt: f32,
+    /// Per-frame focus bookkeeping across docked/floating/popped `Tab::PlayClient` tabs.
+    pub play_client_popped_focused: Option<usize>,
+    pub play_client_main_drawn: Vec<usize>,
+    pub play_client_main_clicked: Option<usize>,
+    pub play_server_drawn: bool,
+    pub play_server_clicked: bool,
     /// Dock panels to open / close at the end of the frame (None = toggle).
     pub panel_requests: Vec<(Tab, Option<bool>)>,
     /// Panels open in the dock last frame (their menu checkmarks).
@@ -140,6 +211,17 @@ impl Default for UiState {
         UiState {
             tab: RibbonTab::Home,
             run_type: RunType::Test,
+            server_client_count: 2,
+            play_client_open_mode: PlayClientOpenMode::OsWindow,
+            play_clients_default_hq: false,
+            mobile_clients_menu_open: false,
+            play_client_disconnect_req: None,
+            play_client_frame_dt: 1.0 / 60.0,
+            play_client_popped_focused: None,
+            play_client_main_drawn: Vec::new(),
+            play_client_main_clicked: None,
+            play_server_drawn: false,
+            play_server_clicked: false,
             panel_requests: Vec::new(),
             panels_open: HashSet::new(),
             dock_moves: Vec::new(),
@@ -298,6 +380,7 @@ pub const VIEW: &[M] = &[
     I("Zoom Out", "Ctrl+-", "zoom_out"),
     I("Viewport Fullscreen", "F11", "full_screen"),
     I("Mobile UI", "", "mobile_ui"),
+    I("Movement Gizmos", "", "fly_pad"),
     S,
     I("Show View Selector", "", "view_selector"),
     I("Show Wind Direction", "", "wind_direction"),

@@ -211,12 +211,12 @@ fn constraint_menu_entry(ui: &mut egui::Ui, entry: Option<(&str, &str)>, act: &m
 /// A top-row icon button (Play, Pause, Stop, Notifications…).
 fn top_icon(ui: &mut egui::Ui, icon: &str, color: Color32, enabled: bool) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), sense);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), sense);
     if enabled && resp.hovered() {
         ui.painter().rect_filled(r, 3.0, theme::hover_bg());
     }
     let col = if enabled { color } else { color.gamma_multiply(0.35) };
-    rustudio_engine::ti::paint(ui.painter(), r.shrink2(Vec2::new(6.0, 4.0)), icon, col);
+    rustudio_engine::ti::paint(ui.painter(), r.shrink2(Vec2::new(4.0, 4.0)), icon, col);
     resp
 }
 
@@ -274,9 +274,15 @@ fn paint_right_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
 
 impl Editor {
     fn right_controls_width(&self, ui: &egui::Ui, compact_extras: bool, compact_collab: bool) -> f32 {
-        let spacing = if compact_extras { 4.0 } else { 6.0 };
+        let spacing = if compact_collab {
+            2.0
+        } else if compact_extras {
+            4.0
+        } else {
+            6.0
+        };
         let collab_w = if compact_collab {
-            28.0
+            24.0
         } else {
             let tw = ui
                 .painter()
@@ -291,9 +297,9 @@ impl Editor {
         };
         let mut items = vec![
             24.0, // account
-            28.0, // bell
-            28.0, // users-group
-            28.0, // share
+            24.0, // bell
+            24.0, // users-group
+            24.0, // share
             collab_w,
             self.mcp_top_button_width(ui, compact_extras),
             self.assistant_top_button_width(ui, compact_extras),
@@ -501,33 +507,6 @@ impl Editor {
     /// pinned on the right, and overflowing tabs fade smoothly behind `⋮`.
     pub fn studio_top_row(&mut self, ui: &mut egui::Ui) {
         let mode = self.game.play.as_ref().map(|p| p.mode);
-        let avail = ui.available_width();
-        let showing_play_side = self
-            .game
-            .play
-            .as_ref()
-            .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play);
-
-        let mut left_items = 6; // Test combo, play, pause, stop, device sim, mobile ui
-        if crate::viewport_fullscreen::supported() {
-            left_items += 1;
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            left_items += 1;
-        }
-        let mut left_est = 94.0 + (left_items - 1) as f32 * 28.0 + (left_items - 1) as f32 * 4.0;
-        if showing_play_side {
-            left_est += 92.0 + 4.0;
-        }
-
-        // Keep right controls full-label as long as there is room for at least the first tab + `⋮`.
-        // Only compact Rustudio's extra right-side pills (Assistant/File Sync/MCP) on very narrow
-        // windows so `Home` + fade + `⋮` remain visible on the same single row.
-        let right_full_w = self.right_controls_width(ui, false, false);
-        let right_compact_extras_w = self.right_controls_width(ui, true, false);
-        let compact_extras = avail < left_est + right_full_w + 112.0;
-        let compact_collab = compact_extras && avail < left_est + right_compact_extras_w + 80.0;
 
         let mut left_end = ui.cursor().min.x;
         let mut right_start = ui.max_rect().max.x;
@@ -552,12 +531,94 @@ impl Editor {
             if let Some(t) = picked {
                 self.ui.run_type = t;
             }
+            if mode.is_none() && self.ui.run_type == RunType::ServerClients {
+                let mut count = self.ui.server_client_count.min(8);
+                let label = if count == 1 {
+                    "1 Player".to_string()
+                } else {
+                    format!("{count} Players")
+                };
+                let resp = egui::ComboBox::from_id_salt("server_client_count")
+                    .width(74.0)
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for n in 0..=8u8 {
+                            let text = if n == 1 {
+                                "1 Player".to_string()
+                            } else {
+                                format!("{n} Players")
+                            };
+                            if ui.selectable_value(&mut count, n, text).clicked() {
+                                self.ui.server_client_count = n;
+                                self.ui.layout_dirty = true;
+                            }
+                        }
+                    })
+                    .response;
+                self.ui_rects.insert("test.client_count", resp.rect);
+
+                let embedded = self.ui.popped_class == Some(egui::ViewportClass::EmbeddedWindow);
+                let os_ok = crate::studio_ui::PlayClientOpenMode::os_window_supported() && !embedded;
+                let mut open_mode = self.ui.play_client_open_mode.effective(embedded);
+                let mode_resp = egui::ComboBox::from_id_salt("server_client_open_mode")
+                    .width(92.0)
+                    .selected_text(open_mode.label())
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(126.0);
+                        for m in crate::studio_ui::PlayClientOpenMode::ALL {
+                            let enabled = os_ok || m != crate::studio_ui::PlayClientOpenMode::OsWindow;
+                            let r = ui.add_enabled(
+                                enabled,
+                                egui::Button::selectable(open_mode == m, m.label()),
+                            );
+                            if r.clicked() {
+                                open_mode = m;
+                                self.ui.play_client_open_mode = m;
+                                self.ui.layout_dirty = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Where new Client views open by default");
+                self.ui_rects.insert("test.client_open_mode", mode_resp.rect);
+
+                let default_hq = self.ui.play_clients_default_hq;
+                let hq_btn = egui::Button::new(
+                    egui::RichText::new("HQ").size(10.5).color(if default_hq {
+                        Color32::WHITE
+                    } else {
+                        theme::text_dim()
+                    }),
+                )
+                .fill(if default_hq { theme::accent() } else { theme::panel_alt() })
+                .corner_radius(3.0);
+                let hq_resp = ui
+                    .add_sized([28.0, 20.0], hq_btn)
+                    .on_hover_text(if default_hq {
+                        "Default to HQ ON — Server and all Clients start in Full Quality"
+                    } else {
+                        "Default to HQ — start Server and all Clients in Full Quality (disable background throttling)"
+                    });
+                self.ui_rects.insert("test.client_default_hq", hq_resp.rect);
+                if hq_resp.clicked() {
+                    self.ui.play_clients_default_hq = !self.ui.play_clients_default_hq;
+                    self.ui.layout_dirty = true;
+                }
+            }
             let key = match self.ui.run_type {
                 RunType::Test => " (F5)",
                 RunType::Run => " (F8)",
+                RunType::ServerClients => " (F7)",
                 _ => "",
             };
-            let tip = format!("{}{key}", self.ui.run_type.label());
+            let tip = match self.ui.run_type {
+                RunType::ServerClients => format!(
+                    "Server & Clients ({} {}){key}",
+                    self.ui.server_client_count,
+                    if self.ui.server_client_count == 1 { "Player" } else { "Players" }
+                ),
+                _ => format!("{}{key}", self.ui.run_type.label()),
+            };
             let resp = top_icon(ui, "player-play-filled", theme::accent(), mode.is_none()).on_hover_text(tip);
             self.ui_rects.insert("test.play", resp.rect);
             if mode.is_none() && resp.clicked() {
@@ -565,42 +626,330 @@ impl Editor {
             }
             let resp = top_icon(ui, "player-pause-filled", theme::text(), false).on_hover_text("Pause: not in rustudio yet");
             self.ui_rects.insert("test.pause", resp.rect);
+            let stop_tip = if self.game.is_multi_window() {
+                "Stop Server & close all Client windows (Shift+F5)"
+            } else {
+                "Stop (Shift+F5)"
+            };
             let resp = top_icon(ui, "player-stop-filled", Color32::from_rgb(200, 60, 60), mode.is_some())
-                .on_hover_text("Stop (Shift+F5)");
+                .on_hover_text(stop_tip);
             self.ui_rects.insert("test.stop", resp.rect);
             if mode.is_some() && resp.clicked() {
                 self.stop_play();
             }
-            if let Some(showing) = self
+            if let Some((showing, client_count, viewed_client, multi_client, multi_window, focused_client, client_names, client_open, client_hq, server_hq)) = self
                 .game
                 .play
                 .as_ref()
                 .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
-                .map(|p| p.showing)
+                .map(|p| {
+                    (
+                        p.showing,
+                        p.client_count,
+                        p.viewed_client,
+                        p.multi_client,
+                        p.multi_window,
+                        p.focused_client,
+                        p.client_names.clone(),
+                        p.client_windows.iter().map(|w| w.open).collect::<Vec<_>>(),
+                        p.client_windows.iter().map(|w| w.full_quality).collect::<Vec<_>>(),
+                        p.server_full_quality,
+                    )
+                })
             {
                 use rustudio_engine::runtime::Side;
-                let is_server = showing == Side::Server;
-                let label = if is_server { "Server" } else { "Client" };
-                let fill = if is_server {
-                    Color32::from_rgb(38, 128, 72)
+                if multi_window || multi_client || client_count > 1 {
+                    let active_label = if multi_window {
+                        match focused_client {
+                            Some(idx) => client_names
+                                .get(idx)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Player{}", idx + 1)),
+                            None => format!("Server ({client_count})"),
+                        }
+                    } else if showing == Side::Server {
+                        format!("Server ({client_count})")
+                    } else {
+                        client_names
+                            .get(viewed_client)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Player{}", viewed_client + 1))
+                    };
+                    let mut focus_server = false;
+                    let mut focus_client: Option<usize> = None;
+                    let mut disconnect_client: Option<usize> = None;
+                    let mut toggle_server_hq = false;
+                    let mut toggle_client_hq: Option<usize> = None;
+                    let mut toggle_default_hq: Option<bool> = None;
+                    let mut set_open_mode: Option<crate::studio_ui::PlayClientOpenMode> = None;
+                    let mut add_client = false;
+                    let embedded = self.ui.popped_class == Some(egui::ViewportClass::EmbeddedWindow);
+                    let os_ok = crate::studio_ui::PlayClientOpenMode::os_window_supported() && !embedded;
+                    let cur_open_mode = self.ui.play_client_open_mode.effective(embedded);
+                    let cur_default_hq = self.ui.play_clients_default_hq;
+                    let combo_resp = egui::ComboBox::from_id_salt("play_client_picker")
+                        .width(106.0)
+                        .selected_text(active_label)
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(188.0);
+                            let srv_active = if multi_window {
+                                focused_client.is_none()
+                            } else {
+                                showing == Side::Server
+                            };
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        srv_active,
+                                        egui::RichText::new("Server").color(if srv_active {
+                                            Color32::from_rgb(80, 210, 125)
+                                        } else {
+                                            theme::text()
+                                        }),
+                                    )
+                                    .on_hover_text("Focus Server view & inspect Server DataModel")
+                                    .clicked()
+                                {
+                                    focus_server = true;
+                                }
+                                if multi_window {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let hq_btn = egui::Button::new(
+                                            egui::RichText::new("HQ").size(10.0).color(if server_hq {
+                                                Color32::WHITE
+                                            } else {
+                                                theme::text_dim()
+                                            }),
+                                        )
+                                        .fill(if server_hq { theme::accent() } else { theme::panel_alt() })
+                                        .corner_radius(3.0);
+                                        if ui
+                                            .add(hq_btn)
+                                            .on_hover_text(if server_hq {
+                                                "Full Quality ON — Server stays at full quality & frame rate even when unfocused"
+                                            } else {
+                                                "Pin Server to Full Quality (disable background throttling)"
+                                            })
+                                            .clicked()
+                                        {
+                                            toggle_server_hq = true;
+                                        }
+                                    });
+                                }
+                            });
+                            if client_count > 0 {
+                                ui.separator();
+                            }
+                            for idx in 0..client_count {
+                                let label = client_names
+                                    .get(idx)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("Player{}", idx + 1));
+                                let is_open = !multi_window || client_open.get(idx).copied().unwrap_or(false);
+                                let is_hq = client_hq.get(idx).copied().unwrap_or(false);
+                                let is_active = if multi_window {
+                                    focused_client == Some(idx)
+                                } else {
+                                    showing == Side::Client && viewed_client == idx
+                                };
+                                let text = if is_open {
+                                    label.clone()
+                                } else {
+                                    format!("{label} (hidden)")
+                                };
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .selectable_label(is_active, text)
+                                        .on_hover_text(if multi_window {
+                                            if is_open {
+                                                format!("Focus {label}'s window/tab")
+                                            } else {
+                                                format!("Show & focus {label}'s window")
+                                            }
+                                        } else {
+                                            format!("View & control {label}")
+                                        })
+                                        .clicked()
+                                    {
+                                        focus_client = Some(idx);
+                                    }
+                                    if multi_client || multi_window {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if multi_client
+                                                && ui
+                                                    .small_button(egui::RichText::new("×").color(Color32::from_rgb(220, 95, 95)))
+                                                    .on_hover_text(format!("Disconnect {label} (Exit Client)"))
+                                                    .clicked()
+                                            {
+                                                disconnect_client = Some(idx);
+                                            }
+                                            if multi_window {
+                                                let hq_btn = egui::Button::new(
+                                                    egui::RichText::new("HQ").size(10.0).color(if is_hq {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        theme::text_dim()
+                                                    }),
+                                                )
+                                                .fill(if is_hq { theme::accent() } else { theme::panel_alt() })
+                                                .corner_radius(3.0);
+                                                if ui
+                                                    .add(hq_btn)
+                                                    .on_hover_text(if is_hq {
+                                                        format!("Full Quality ON — {label} stays at full quality & frame rate even when unfocused")
+                                                    } else {
+                                                        format!("Pin {label} to Full Quality (disable background throttling)")
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    toggle_client_hq = Some(idx);
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                            if multi_client {
+                                ui.separator();
+                                let can_add = client_count < 8;
+                                let add_btn = ui.add_enabled(
+                                    can_add,
+                                    egui::Button::new("+ Add Client").frame(false),
+                                );
+                                if add_btn
+                                    .on_hover_text(if can_add {
+                                        "Join an additional live Player into this Server"
+                                    } else {
+                                        "Maximum 8 concurrent clients reached"
+                                    })
+                                    .clicked()
+                                {
+                                    add_client = true;
+                                }
+                            }
+                            if multi_window {
+                                ui.separator();
+                                let mut hq_def = cur_default_hq;
+                                if ui
+                                    .checkbox(&mut hq_def, "Default to HQ")
+                                    .on_hover_text("Start new sessions and newly added Clients in Full Quality")
+                                    .changed()
+                                {
+                                    toggle_default_hq = Some(hq_def);
+                                }
+                                ui.menu_button(
+                                    format!("Open as: {}", cur_open_mode.label()),
+                                    |ui| {
+                                        for m in crate::studio_ui::PlayClientOpenMode::ALL {
+                                            let enabled =
+                                                os_ok || m != crate::studio_ui::PlayClientOpenMode::OsWindow;
+                                            if ui
+                                                .add_enabled(
+                                                    enabled,
+                                                    egui::Button::selectable(cur_open_mode == m, m.label()),
+                                                )
+                                                .clicked()
+                                            {
+                                                set_open_mode = Some(m);
+                                                ui.close();
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                        })
+                        .response;
+                    self.ui_rects.insert("test.client_server", combo_resp.rect);
+                    if focus_server {
+                        if multi_window {
+                            if let Some(p) = self.game.play.as_mut() {
+                                p.focused_client = None;
+                                p.inspected_client = None;
+                            }
+                            self.switch_to_viewport = true;
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                        } else if showing != Side::Server {
+                            self.show_play_side(Side::Server);
+                        }
+                    } else if let Some(idx) = focus_client {
+                        if multi_window {
+                            if let Some(p) = self.game.play.as_mut() {
+                                if let Some(w) = p.client_windows.get_mut(idx) {
+                                    w.open = true;
+                                    w.focus_requested = true;
+                                }
+                                p.focused_client = Some(idx);
+                            }
+                        } else {
+                            self.show_play_client(idx);
+                        }
+                    }
+                    if toggle_server_hq {
+                        if let Some(p) = self.game.play.as_mut() {
+                            p.server_full_quality = !p.server_full_quality;
+                        }
+                    }
+                    if let Some(idx) = toggle_client_hq {
+                        if let Some(w) = self
+                            .game
+                            .play
+                            .as_mut()
+                            .and_then(|p| p.client_windows.get_mut(idx))
+                        {
+                            w.full_quality = !w.full_quality;
+                        }
+                    }
+                    if let Some(hq_def) = toggle_default_hq {
+                        self.ui.play_clients_default_hq = hq_def;
+                        self.ui.layout_dirty = true;
+                        if let Some(p) = self.game.play.as_mut() {
+                            p.default_full_quality = hq_def;
+                        }
+                    }
+                    if let Some(m) = set_open_mode {
+                        self.ui.play_client_open_mode = m;
+                        self.ui.layout_dirty = true;
+                    }
+                    if let Some(idx) = disconnect_client {
+                        self.remove_play_client(idx);
+                    }
+                    if add_client {
+                        if let Some(new_idx) = self.add_play_client() {
+                            if let Some(w) = self
+                                .game
+                                .play
+                                .as_mut()
+                                .and_then(|p| p.client_windows.get_mut(new_idx))
+                            {
+                                w.open = true;
+                                w.focus_requested = true;
+                            }
+                        }
+                    }
                 } else {
-                    theme::panel_alt()
-                };
-                let tip = if is_server {
-                    "Current: Server — click to switch to Client (edits here update physics and replicate to Client)"
-                } else {
-                    "Current: Client — click to switch to Server (edits on Server update physics and replicate to Client)"
-                };
-                let btn = egui::Button::new(
-                    egui::RichText::new(format!("Current: {label}")).size(11.5).color(theme::text()),
-                )
-                .fill(fill)
-                .corner_radius(4.0);
-                let resp = ui.add_sized([92.0, 22.0], btn).on_hover_text(tip);
-                self.ui_rects.insert("test.client_server", resp.rect);
-                if resp.clicked() {
-                    let next = if is_server { Side::Client } else { Side::Server };
-                    self.show_play_side(next);
+                    let is_server = showing == Side::Server;
+                    let label = if is_server { "Server" } else { "Client" };
+                    let fill = if is_server {
+                        Color32::from_rgb(38, 128, 72)
+                    } else {
+                        theme::panel_alt()
+                    };
+                    let tip = if is_server {
+                        "Current: Server — click to switch to Client (edits here update physics and replicate to Client)"
+                    } else {
+                        "Current: Client — click to switch to Server (edits on Server update physics and replicate to Client)"
+                    };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(format!("Current: {label}")).size(11.5).color(theme::text()),
+                    )
+                    .fill(fill)
+                    .corner_radius(4.0);
+                    let resp = ui.add_sized([92.0, 22.0], btn).on_hover_text(tip);
+                    self.ui_rects.insert("test.client_server", resp.rect);
+                    if resp.clicked() {
+                        let next = if is_server { Side::Client } else { Side::Server };
+                        self.show_play_side(next);
+                    }
                 }
             }
             // Device Simulator (Test > Device Simulator; greyed during Play).
@@ -622,6 +971,22 @@ impl Editor {
             .clicked()
             {
                 rustudio_core::rustudio_settings::set_mobile_ui(!mob_on);
+            }
+            let fly_on = rustudio_core::rustudio_settings::desktop_fly_pad();
+            let fly_resp = top_icon(
+                ui,
+                "device-gamepad-2",
+                if fly_on { theme::accent() } else { theme::text() },
+                true,
+            )
+            .on_hover_text(if fly_on {
+                "Movement Gizmos: On — shows on-screen fly joystick & altitude pad in the 3D viewport (click to hide)"
+            } else {
+                "Movement Gizmos: Off — show on-screen fly joystick & altitude pad in the 3D viewport"
+            });
+            self.ui_rects.insert("test.fly_pad", fly_resp.rect);
+            if fly_resp.clicked() {
+                rustudio_core::rustudio_settings::set_desktop_fly_pad(!fly_on);
             }
             if crate::viewport_fullscreen::supported() {
                 let (enabled, active) = self.action_state("full_screen");
@@ -659,12 +1024,31 @@ impl Editor {
             }
             left_end = ui.cursor().min.x;
 
+            // Compact Assistant / File Sync / MCP (and then Collaborate) the moment
+            // the right controls start touching the full middle ribbon tabs.
+            let (_, _, tabs_full_w) = measure_ribbon_tabs(ui);
+            let tabs_slot_need = tabs_full_w + 24.0; // gap_l (12) + tabs + '+' + gap_r (8) + small cushion
+            let right_full_w = self.right_controls_width(ui, false, false);
+            let right_compact_extras_w = self.right_controls_width(ui, true, false);
+            let remaining = (ui.max_rect().max.x - left_end).max(0.0);
+            let compact_extras = remaining < tabs_slot_need + right_full_w;
+            let compact_collab = compact_extras && remaining < tabs_slot_need + right_compact_extras_w;
+
             let right_resp = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Clip the right strip so it can never paint over the left controls on extreme narrow widths.
                 let mut rclip = ui.clip_rect();
                 rclip.min.x = rclip.min.x.max(left_end + 4.0);
                 ui.set_clip_rect(rclip);
-                ui.spacing_mut().item_spacing = egui::vec2(if compact_extras { 4.0 } else { 6.0 }, 0.0);
+                ui.spacing_mut().item_spacing = egui::vec2(
+                    if compact_collab {
+                        2.0
+                    } else if compact_extras {
+                        4.0
+                    } else {
+                        6.0
+                    },
+                    0.0,
+                );
                 // The account: a round button and its menu (Add Account, Log Out).
                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                 if let Some(id) = self.game.account.user_id() {
@@ -699,7 +1083,7 @@ impl Editor {
                 }
                 top_icon(ui, "share", theme::text(), false).on_hover_text("Share: not in rustudio yet");
                 if compact_collab {
-                    let (cr, cresp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click());
+                    let (cr, cresp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
                     let bg = if self.cloud.live_collaborators_open {
                         theme::active_tab()
                     } else if cresp.hovered() {
@@ -720,11 +1104,16 @@ impl Editor {
                         "user-plus",
                         theme::text(),
                     );
+                    self.ui_rects.insert("collab.button", cr);
                     if cresp.on_hover_text("Collaborate").clicked() {
                         self.cloud.live_collaborators_open = true;
                     }
-                } else if ui.button("Collaborate").clicked() {
-                    self.cloud.live_collaborators_open = true;
+                } else {
+                    let cresp = ui.button("Collaborate");
+                    self.ui_rects.insert("collab.button", cresp.rect);
+                    if cresp.clicked() {
+                        self.cloud.live_collaborators_open = true;
+                    }
                 }
                 // (right to left: the MCP button sits left of Collaborate)
                 self.mcp_top_button(ui, compact_extras);
@@ -1672,10 +2061,11 @@ mod tests {
             "test.pause",
             "test.stop",
             "test.device_simulator",
+            "test.fly_pad",
         ];
         let right_keys = ["assistant.button", "filesync.button", "mcp.button", "account"];
 
-        for width in [1440.0_f32, 1140.0, 980.0, 761.0, 560.0] {
+        for width in [1440.0_f32, 1220.0, 1140.0, 980.0, 761.0, 560.0] {
             ed.ui_rects.clear();
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1775,8 +2165,17 @@ mod tests {
 
             if width >= 1400.0 {
                 assert!(overflow_r.is_none(), "wide window ({width}) should show + not overflow menu");
-            } else if width <= 990.0 {
+            } else if width <= 960.0 {
                 assert!(overflow_r.is_some(), "narrow window ({width}) should turn + into overflow menu");
+            }
+            if overflow_r.is_some() {
+                let asst_w = ed.ui_rects["assistant.button"].width();
+                let mcp_w = ed.ui_rects["mcp.button"].width();
+                let collab_w = ed.ui_rects["collab.button"].width();
+                assert!(
+                    asst_w <= 30.0 && mcp_w <= 30.0 && collab_w <= 30.0,
+                    "width={width}: Assistant ({asst_w}), MCP ({mcp_w}), and Collaborate ({collab_w}) must compact before middle tabs overflow"
+                );
             }
         }
     }

@@ -230,6 +230,11 @@ fn parse(text: &str) -> Option<Rules> {
                 Some(l) => (sandbox_of(Some(l)), 0),
                 None => (0, 0),
             };
+            // Game scripts read Workspace.AuthorityMode in Studio 0.749
+            // (`workspace.AuthorityMode` is Enum.AuthorityMode.Server on
+            // both sides; the reference page says None). This dump still tags
+            // the read RobloxScriptSecurity; writing stays refused.
+            let rs = if class == "Workspace" && name == "AuthorityMode" { 0 } else { rs };
             let rule = Rule {
                 class,
                 kind,
@@ -283,26 +288,81 @@ pub fn member_write_secured(class: &str, name: &str) -> bool {
 
 // ------------------------------------------------------- thread identity
 
+/// Per-VM table mapping owning script `Ref`s to compact 1-based slots packed
+/// into the upper bits of Luau's per-thread `threaddata` alongside identity.
+/// This keeps `userthread` allocation-free and portable across 32-bit wasm32
+/// (24-bit slot space = 16M scripts per VM).
+#[derive(Default)]
+struct ScriptOwners {
+    by_ref: FxHashMap<Ref, u32>,
+    by_slot: Vec<Ref>,
+}
+
+const SCRIPT_SLOT_MAX: u32 = 0x007F_FFFF;
+
 fn state_of(th: &Thread) -> *mut ffi::lua_State {
     th.to_pointer() as *mut ffi::lua_State
 }
 
 /// Thread data bit: the thread was handed to a script (`coroutine.running`),
-/// so a reference to it may be kept; set beside the identity (`id + 1`).
+/// so a reference to it may be kept; packed in bit 31 beside identity
+/// (bits 0..8, `id + 1`) and owning-script slot (bits 8..31) so all three
+/// fit in 32-bit `usize` (wasm32) without overlapping.
 /// A spare handler thread is reused only without it (scene::recycle).
-const EXPOSED: usize = 1 << 16;
+const EXPOSED: usize = 1 << 31;
 
 unsafe fn ident_of(l: *mut ffi::lua_State) -> u8 {
-    match unsafe { ffi::lua_getthreaddata(l) } as usize & !EXPOSED {
+    match (unsafe { ffi::lua_getthreaddata(l) } as usize) & 0xFF {
         0 => GAME,
         n => (n - 1) as u8,
     }
 }
 
-/// Changes `l`'s identity, keeping its exposed bit.
+/// Changes `l`'s identity, keeping its exposed bit and owning-script slot.
 unsafe fn set_ident(l: *mut ffi::lua_State, id: u8) {
-    let exposed = unsafe { ffi::lua_getthreaddata(l) } as usize & EXPOSED;
-    unsafe { ffi::lua_setthreaddata(l, (exposed | (id as usize + 1)) as *mut std::ffi::c_void) }
+    let cur = unsafe { ffi::lua_getthreaddata(l) } as usize;
+    let next = (cur & !0xFF) | ((id as usize) + 1);
+    unsafe { ffi::lua_setthreaddata(l, next as *mut std::ffi::c_void) }
+}
+
+unsafe fn script_slot_of(l: *mut ffi::lua_State) -> u32 {
+    (((unsafe { ffi::lua_getthreaddata(l) } as usize) & !EXPOSED) >> 8) as u32
+}
+
+unsafe fn set_script_slot(l: *mut ffi::lua_State, slot: u32) {
+    let cur = unsafe { ffi::lua_getthreaddata(l) } as usize;
+    let next = (cur & (0xFF | EXPOSED)) | (((slot & SCRIPT_SLOT_MAX) as usize) << 8);
+    unsafe { ffi::lua_setthreaddata(l, next as *mut std::ffi::c_void) }
+}
+
+fn intern_script(lua: &Lua, script: Option<Ref>) -> u32 {
+    let Some(r) = script else {
+        return 0;
+    };
+    if lua.app_data_ref::<ScriptOwners>().is_none() {
+        lua.set_app_data(ScriptOwners::default());
+    }
+    let Some(mut owners) = lua.app_data_mut::<ScriptOwners>() else {
+        return 0;
+    };
+    if let Some(&slot) = owners.by_ref.get(&r) {
+        return slot;
+    }
+    if owners.by_slot.len() >= SCRIPT_SLOT_MAX as usize {
+        return 0;
+    }
+    owners.by_slot.push(r);
+    let slot = owners.by_slot.len() as u32;
+    owners.by_ref.insert(r, slot);
+    slot
+}
+
+fn resolve_script(lua: &Lua, slot: u32) -> Option<Ref> {
+    if slot == 0 {
+        return None;
+    }
+    let owners = lua.app_data_ref::<ScriptOwners>()?;
+    owners.by_slot.get((slot - 1) as usize).copied()
 }
 
 /// `coroutine.running`, as Luau's (`corunning`: the thread, nil on the main
@@ -325,7 +385,7 @@ pub fn exposed(th: &Thread) -> bool {
 }
 
 /// Luau's thread-creation callback: a new thread takes its parent's identity
-/// (not its exposed bit: nothing has handed the new thread out yet).
+/// and owning script (not its exposed bit: nothing has handed the new thread out yet).
 unsafe extern "C-unwind" fn userthread(parent: *mut ffi::lua_State, child: *mut ffi::lua_State) {
     if !parent.is_null() {
         let data = unsafe { ffi::lua_getthreaddata(parent) } as usize & !EXPOSED;
@@ -375,6 +435,68 @@ pub fn of(th: &Thread) -> u8 {
     unsafe { ident_of(state_of(th)) }
 }
 
+/// Sets the owning script of `th` (`None` clears it so callbacks from
+/// scriptless callers do not inherit the firing thread's owner).
+pub fn set_script(lua: &Lua, th: &Thread, script: Option<Ref>) {
+    let slot = intern_script(lua, script);
+    unsafe { set_script_slot(state_of(th), slot) }
+}
+
+/// The owning script of `th`, if any.
+pub fn thread_script(lua: &Lua, th: &Thread) -> Option<Ref> {
+    let slot = unsafe { script_slot_of(state_of(th)) };
+    resolve_script(lua, slot)
+}
+
+/// The owning script of the currently running thread, if any.
+pub fn current_script(lua: &Lua) -> Option<Ref> {
+    thread_script(lua, &lua.current_thread())
+}
+
+/// Raw owning-script slot of the currently running thread (`0` = none).
+pub fn current_script_slot(lua: &Lua) -> u32 {
+    unsafe { script_slot_of(state_of(&lua.current_thread())) }
+}
+
+/// Sets a thread's raw owning-script slot directly (propagated from a binder).
+pub fn set_thread_script_slot(th: &Thread, slot: u32) {
+    unsafe { set_script_slot(state_of(th), slot) }
+}
+
+/// Interns `script` into a compact slot (`0` for `None`).
+pub fn script_slot(lua: &Lua, script: Option<Ref>) -> u32 {
+    intern_script(lua, script)
+}
+
+/// Looks up `script`'s existing slot without allocating one.
+pub fn script_slot_existing(lua: &Lua, script: Ref) -> Option<u32> {
+    lua.app_data_ref::<ScriptOwners>()?.by_ref.get(&script).copied()
+}
+
+/// Switches both identity and owning-script slot on the running thread,
+/// returning the previous `(ident, slot)` for `restore_current_ctx`.
+pub fn set_current_ctx(lua: &Lua, id: u8, slot: u32) -> (u8, u32) {
+    let cur = lua.current_thread();
+    let l = state_of(&cur);
+    let prev_id = unsafe { ident_of(l) };
+    let prev_slot = unsafe { script_slot_of(l) };
+    unsafe {
+        set_ident(l, id);
+        set_script_slot(l, slot);
+    }
+    (prev_id, prev_slot)
+}
+
+/// Restores `(ident, slot)` previously returned by `set_current_ctx`.
+pub fn restore_current_ctx(lua: &Lua, id: u8, slot: u32) {
+    let cur = lua.current_thread();
+    let l = state_of(&cur);
+    unsafe {
+        set_ident(l, id);
+        set_script_slot(l, slot);
+    }
+}
+
 /// Runs `f` with the main thread at `id` (the harness), restoring it after
 /// (also on unwind).
 pub fn with_main_identity<R>(lua: &Lua, id: u8, f: impl FnOnce() -> R) -> R {
@@ -417,6 +539,31 @@ fn internal_chunk(src: &[u8]) -> bool {
         || s == b"geometry_ops"
         || s == b"geometry_nav"
         || s == b"web_social_http"
+        || s == b"web_social_web"
+        || s == b"stub-default"
+}
+
+/// Whether `f` was defined in rustudio's own engine Lua (`=rustudio.*`, etc.),
+/// rather than a place script, plugin, or CoreScript. Engine-internal signal
+/// listeners (e.g. `BindToRenderStep`'s shared `RenderStepped` hook) must not
+/// be owned by whichever game script first triggered their lazy setup.
+pub(crate) fn is_engine_function(f: &Function) -> bool {
+    let info = f.info();
+    let Some(src) = info.source.as_deref() else {
+        return false;
+    };
+    let bytes = src.as_bytes();
+    if bytes.starts_with(b"@") {
+        return false;
+    }
+    let s = bytes.strip_prefix(b"=").unwrap_or(bytes);
+    s.starts_with(b"rustudio.")
+        || s.starts_with(b"gui_input.")
+        || s == b"StudioTestService"
+        || s == b"geometry_ops"
+        || s == b"geometry_nav"
+        || s == b"web_social_http"
+        || s == b"web_social_web"
         || s == b"stub-default"
 }
 
@@ -448,7 +595,7 @@ fn caller_is_internal(l: *mut ffi::lua_State) -> Option<bool> {
 
 /// Whether the running code may do something `id` lacks a capability for:
 /// rustudio's own Lua, or Rust driving the engine on the main thread.
-fn internal(lua: &Lua) -> bool {
+pub(crate) fn internal(lua: &Lua) -> bool {
     let th = lua.current_thread();
     let l = state_of(&th);
     match caller_is_internal(l) {

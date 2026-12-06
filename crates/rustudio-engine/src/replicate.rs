@@ -4,7 +4,7 @@
 //! client; property changes, creations, reparents and destroys stream over;
 //! client changes stay on the client.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use rustudio_core::time::{Duration, Instant};
 
 use rbx_dom_weak::types::{Ref, Variant};
@@ -23,12 +23,24 @@ pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
 /// (its parent never exists on the client). Each client makes its own
 /// Workspace.CurrentCamera instead. [verified: Studio 0.747
 /// `MegaReplicator::crashIfQueueingNoReplicateObject` aborts with "Queueing
-/// never replicate instance!" when the class descriptor's flag word (+0x1bc,
+/// never replicate instance!" when the class descriptor's flag word (
 /// copied from the class's registration attributes) has neither bit 0x2 nor
 /// 0x4; Camera registers 0x119 (neither), as ServerStorage 0x109 does, while
 /// Folder, Part, Workspace, ViewportFrame and ObjectValue register 0x11b and
 /// PlayerGui 0x105. API dump: Camera is tagged NotReplicated.]
 pub const NEVER_REPLICATED: &[&str] = &["Camera"];
+
+/// Containers directly under a `Player` that replicate ONLY to that owning
+/// player, never to other clients (Roblox replication model: each client sees
+/// other `Player` objects and their `leaderstats`/public children, plus their
+/// `Character` in `Workspace`, but never another player's `PlayerGui`,
+/// `PlayerScripts`, `StarterGear`, or `Backpack`).
+pub const PLAYER_PRIVATE_CONTAINERS: &[&str] = &[
+    "PlayerGui",
+    "PlayerScripts",
+    "StarterGear",
+    "Backpack",
+];
 
 /// Properties that never replicate: the client keeps its own value (a
 /// server Camera would be unknown there anyway). [verified: API dump tags
@@ -37,6 +49,22 @@ const NOT_REPLICATED_PROPS: &[(&str, &str)] = &[("Workspace", "CurrentCamera"), 
 
 fn never_replicated(dom: &WeakDom, r: Ref) -> bool {
     dom.get_by_ref(r).is_some_and(|i| NEVER_REPLICATED.contains(&i.class.as_str()))
+}
+
+fn is_other_player_private(dom: &WeakDom, r: Ref, for_player: Option<Ref>) -> bool {
+    let Some(for_player) = for_player else {
+        return false;
+    };
+    let Some(i) = dom.get_by_ref(r) else {
+        return false;
+    };
+    if !PLAYER_PRIVATE_CONTAINERS.contains(&i.class.as_str()) {
+        return false;
+    }
+    let parent = i.parent();
+    parent.is_some()
+        && parent != for_player
+        && dom.get_by_ref(parent).is_some_and(|p| p.class == "Player")
 }
 
 /// Deduplication key for queued per-instance updates (properties, attributes
@@ -54,6 +82,11 @@ enum RepKey {
 pub struct RepMap {
     pub s2c: rustudio_core::RefMap,
     pub c2s: rustudio_core::RefMap,
+    /// Server `Player` ref this replication channel belongs to (`None`
+    /// before the player joins or in single-client tests that don't set one).
+    /// Used to filter other players' private containers (`PlayerGui`,
+    /// `PlayerScripts`, `StarterGear`, `Backpack`).
+    pub for_player: Option<Ref>,
     streaming: Option<Streaming>,
     /// Server changes not yet applied to the client, oldest first.
     queue: VecDeque<Pending>,
@@ -86,6 +119,15 @@ pub struct RepMap {
     frame_budget: Option<Duration>,
     /// Bumped by every link / unlink (readers caching a mapped set).
     revision: u64,
+    /// Server Authority stitching (stitch.rs): the client's instances made
+    /// in simulation callbacks by key (keys in the server's refs) with
+    /// their frame, deferred client keys whose source wasn't linked yet
+    /// (e.g. same-frame `Instance.new` followed by `Clone`), and the
+    /// server's made ones' keys. Play fills both before each frame's
+    /// replication (`add_stitch_keys`).
+    stitch_client: HashMap<crate::stitch::StitchKey, (Ref, u64)>,
+    stitch_client_deferred: Vec<(Ref, crate::stitch::StitchKey)>,
+    stitch_server: HashMap<Ref, crate::stitch::StitchKey>,
 }
 
 /// One unit of replication work.
@@ -168,6 +210,102 @@ impl RepMap {
     /// Changes each time a server ↔ client pair is made or dropped.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The frame's stitch keys: the server's made instances, and the
+    /// client's (their sources mapped to the server's refs when already
+    /// linked, or held in `stitch_client_deferred` to be resolved lazily
+    /// once a same-frame parent/source stitches).
+    pub fn add_stitch_keys(&mut self, server: Vec<(Ref, crate::stitch::StitchKey)>, client: Vec<(Ref, crate::stitch::StitchKey)>) {
+        for (r, key) in server {
+            self.stitch_server.insert(r, key);
+        }
+        for (c, key) in client {
+            let frame = key.frame;
+            match key.source.mapped(&self.c2s) {
+                Some(source) => {
+                    self.stitch_client.insert(crate::stitch::StitchKey { source, ..key }, (c, frame));
+                }
+                None => {
+                    self.stitch_client_deferred.push((c, key));
+                }
+            }
+        }
+    }
+
+    /// Resolves any deferred client stitch keys whose `Source` has now been
+    /// linked in `c2s` (e.g. same-frame `Instance.new` followed by `Clone`).
+    fn promote_deferred_stitches(&mut self) {
+        if self.stitch_client_deferred.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        for (c, key) in self.stitch_client_deferred.drain(..) {
+            let frame = key.frame;
+            if let Some(source) = key.source.mapped(&self.c2s) {
+                self.stitch_client.insert(crate::stitch::StitchKey { source, ..key }, (c, frame));
+            } else {
+                remaining.push((c, key));
+            }
+        }
+        self.stitch_client_deferred = remaining;
+    }
+
+    /// Drops any pending client stitch keys created at or after `frame`
+    /// (called when rolling back speculative client frames).
+    pub fn rollback_client_stitches(&mut self, frame: u64) {
+        self.stitch_client.retain(|_, (_, f)| *f < frame);
+        self.stitch_client_deferred.retain(|(_, k)| k.frame < frame);
+    }
+
+    /// After a frame's replication: once nothing older is still queued
+    /// (budgeted replication can leave a server copy waiting),
+    /// the client's made instances that found no server copy go (Studio
+    /// 0.749: a client-only one is removed once the server's
+    /// state for its frame arrives), and the server's keys that never
+    /// arrived (an unparented instance) are forgotten. Returns the client
+    /// instances to destroy.
+    pub fn unmatched_stitches(&mut self) -> Vec<Ref> {
+        self.unmatched_stitches_up_to(u64::MAX)
+    }
+
+    /// Expires unmatched client stitches created at `frame <= confirmed_frame`
+    ///, leaving newer ahead-of-server speculative instances
+    /// intact while latency > 0.
+    pub fn unmatched_stitches_up_to(&mut self, confirmed_frame: u64) -> Vec<Ref> {
+        if !self.queue.is_empty()
+            || (self.stitch_client.is_empty()
+                && self.stitch_client_deferred.is_empty()
+                && self.stitch_server.is_empty())
+        {
+            return Vec::new();
+        }
+        self.stitch_server.retain(|_, k| k.frame > confirmed_frame);
+        let mut gone = Vec::new();
+        self.stitch_client.retain(|_, (c, f)| {
+            if *f <= confirmed_frame {
+                gone.push(*c);
+                false
+            } else {
+                true
+            }
+        });
+        self.stitch_client_deferred.retain(|(c, k)| {
+            if k.frame <= confirmed_frame {
+                gone.push(*c);
+                false
+            } else {
+                true
+            }
+        });
+        gone
+    }
+
+    /// Whether any stitch key is waiting (a new Play starts with none).
+    pub fn stitches_pending(&self) -> bool {
+        !self.stitch_client.is_empty()
+            || !self.stitch_client_deferred.is_empty()
+            || !self.stitch_server.is_empty()
     }
 
     fn link(&mut self, s: Ref, c: Ref) {
@@ -270,8 +408,15 @@ impl RepMap {
     }
 }
 
-/// Whether a server instance is in a replicated part of the tree.
+/// Whether a server instance is in a replicated part of the tree (ignoring
+/// per-player container filtering).
 pub fn replicated(server: &Document, r: Ref) -> bool {
+    replicated_for(server, r, None)
+}
+
+/// Whether a server instance is replicated to the client owning `for_player`
+/// (`None` means no player-specific filtering).
+pub fn replicated_for(server: &Document, r: Ref, for_player: Option<Ref>) -> bool {
     let root = server.dom.root_ref();
     if r == root {
         return true;
@@ -282,6 +427,9 @@ pub fn replicated(server: &Document, r: Ref) -> bool {
             return false;
         };
         if NEVER_REPLICATED.contains(&i.class.as_str()) {
+            return false;
+        }
+        if is_other_player_private(&server.dom, cur, for_player) {
             return false;
         }
         let parent = i.parent();
@@ -343,7 +491,7 @@ fn copy_one(
         return None;
     }
     let i = src.get_by_ref(r)?;
-    if NEVER_REPLICATED.contains(&i.class.as_str()) {
+    if NEVER_REPLICATED.contains(&i.class.as_str()) || is_other_player_private(src, r, map.for_player) {
         return None;
     }
     let retained = map.streaming.as_mut().and_then(|s| {
@@ -376,6 +524,33 @@ fn copy_one(
     };
     map.link(r, c);
     created.push(c);
+    if i.class == "Animator" {
+        if let Some(ci) = dst.get_by_ref_mut(c) {
+            let for_player = map.for_player;
+            let mut drop_keys: Vec<Ustr> = Vec::new();
+            for key in ci.properties.keys().copied() {
+                let s = key.as_str();
+                if crate::anim_replicate::is_slot_origin_prop(s).is_some() {
+                    drop_keys.push(key);
+                } else if let Some(slot) = crate::anim_replicate::is_slot_prop(s) {
+                    if crate::anim_replicate::slot_origin(src, r, slot)
+                        .is_some_and(|origin| for_player == Some(origin))
+                    {
+                        drop_keys.push(key);
+                    }
+                }
+            }
+            for key in drop_keys {
+                ci.properties.remove(&key);
+            }
+            for slot in 0..crate::anim_replicate::SLOTS {
+                let id_key = ustr(&format!("AnimationId{slot}"));
+                if matches!(ci.properties.get(&id_key), Some(Variant::String(s)) if !s.is_empty()) {
+                    map.anim_dirty.push((c, slot));
+                }
+            }
+        }
+    }
     Some(c)
 }
 
@@ -394,7 +569,7 @@ fn remap_refs(server: Option<&Document>, dst: &mut WeakDom, created: &[Ref], map
             if let Variant::Ref(target) = v {
                 let target = *target;
                 let t = map.s2c.get(&target).copied().unwrap_or_else(Ref::none);
-                if t.is_none() && target.is_some() && server.is_some_and(|s| replicated(s, target)) {
+                if t.is_none() && target.is_some() && server.is_some_and(|s| replicated_for(s, target, map.for_player)) {
                     map.pending_refs.entry(target).or_default().push((*c, k.to_string()));
                 }
                 if t != target {
@@ -412,7 +587,7 @@ fn remap_value(server: &Document, c: Ref, name: &str, v: Variant, map: &mut RepM
     match v {
         Variant::Ref(t) => {
             let ct = map.s2c.get(&t).copied().unwrap_or_else(Ref::none);
-            if ct.is_none() && t.is_some() && replicated(server, t) {
+            if ct.is_none() && t.is_some() && replicated_for(server, t, map.for_player) {
                 map.pending_refs.entry(t).or_default().push((c, name.to_string()));
             }
             Variant::Ref(ct)
@@ -437,7 +612,21 @@ fn flush_refs(client: &Runtime, map: &mut RepMap) {
 /// The client's starting DataModel: a copy of the server's, with the
 /// server-only services present but empty.
 pub fn initial_client(server: &Document, title: String) -> (Document, RepMap) {
+    initial_client_for(server, title, None)
+}
+
+/// Like [`initial_client`], but sets `map.for_player` before copying so a
+/// late-joining client skips existing players' private containers
+/// (`PlayerGui`, `Backpack`, `StarterGear`, `PlayerScripts`). Pass
+/// `Some(Ref::none())` when the joining client's own `Player` has not been
+/// created yet.
+pub fn initial_client_for(
+    server: &Document,
+    title: String,
+    for_player: Option<Ref>,
+) -> (Document, RepMap) {
     let mut map = RepMap::default();
+    map.for_player = for_player;
     if replicate_streaming::enabled(server) {
         map.streaming = Some(Streaming::new(server));
     }
@@ -778,6 +967,11 @@ fn arrive(
     seq: u64,
     created: &mut Vec<Ref>,
 ) -> bool {
+    // Server Authority: the client already made this instance in a
+    // simulation callback (stitch.rs); the two become one.
+    if stitch_arrive(server, client, map, r, cp, seq) {
+        return true;
+    }
     // The client made its own PlayerGui as it joined (Roblox: the join's
     // Preloaded::loadFromBuffer runs Player::createPlayerGui on the local
     // player before ReplicatedFirst starts). The server's, when it arrives,
@@ -868,6 +1062,131 @@ fn arrive(
     true
 }
 
+/// A stitch arrival (Server Authority, stitch.rs): the server's
+/// `r` has the key of an instance the client made in the same simulation
+/// frame. The client's instance becomes `r`'s copy: linked, given the
+/// server's properties (Refs mapped as on any arrival) and attributes,
+/// parented under `cp`, its children paired by key as they arrive (an
+/// Attach), and no longer "client made" for prediction. The client keeps
+/// its own object (Studio 0.749).
+fn stitch_arrive(server: &Document, client: &Runtime, map: &mut RepMap, r: Ref, cp: Ref, seq: u64) -> bool {
+    if map.stitch_server.is_empty() {
+        return false;
+    }
+    map.promote_deferred_stitches();
+    let Some(key) = map.stitch_server.remove(&r) else { return false };
+    let Some(&(c, _)) = map.stitch_client.get(&key) else { return false };
+    let Some(inst) = server.dom.get_by_ref(r) else { return false };
+    let ok = client.world_mut().is_some_and(|w| {
+        w.d().dom.get_by_ref(c).is_some_and(|ci| ci.class == inst.class) && !map.c2s.contains_key(&c)
+    });
+    if !ok {
+        return false;
+    }
+    map.stitch_client.remove(&key);
+    map.link(r, c);
+    let attrs_key = ustr("Attributes");
+    let tags_key = ustr("Tags");
+    let props: Vec<(rbx_dom_weak::Ustr, Variant)> = inst
+        .properties
+        .iter()
+        .filter(|(k, _)| **k != attrs_key && **k != tags_key)
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    // 1. Reset any client-only non-default properties absent on the server.
+    let stale_props: Vec<rbx_dom_weak::Ustr> = client
+        .world_mut()
+        .and_then(|w| {
+            let ci = w.d().dom.get_by_ref(c)?;
+            Some(
+                ci.properties
+                    .keys()
+                    .copied()
+                    .filter(|k| *k != attrs_key && *k != tags_key && !inst.properties.contains_key(k))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    for k in stale_props {
+        client.reset_prop_default(c, k.as_str());
+    }
+    // 2. Apply server properties that differ on the client.
+    let name = inst.name.clone();
+    for (k, v) in props {
+        let same = client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(c).and_then(|i| i.properties.get(&k)) == Some(&v));
+        if same {
+            continue;
+        }
+        let v = remap_value(server, c, k.as_str(), v, map);
+        client.apply_prop(c, k.as_str(), v);
+    }
+    if client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(c).is_some_and(|i| i.name != name)) {
+        client.apply_name(c, &name);
+    }
+    // 3. Reconcile Attributes: apply server attributes and clear any client-only
+    //    speculative attributes absent on the server.
+    let stale_attrs: Vec<String> = client
+        .world_mut()
+        .and_then(|w| {
+            let Variant::Attributes(ca) = w.d().dom.get_by_ref(c)?.properties.get(&attrs_key)? else {
+                return None;
+            };
+            let sa = match inst.properties.get(&attrs_key) {
+                Some(Variant::Attributes(a)) => Some(a),
+                _ => None,
+            };
+            Some(
+                ca.iter()
+                    .filter(|(k, _)| sa.is_none_or(|a| a.get(k.as_str()).is_none()))
+                    .map(|(k, _)| k.clone())
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    for k in stale_attrs {
+        client.apply_attr(c, &k, None);
+    }
+    if let Some(Variant::Attributes(a)) = inst.properties.get(&attrs_key) {
+        for (k, v) in a.iter() {
+            client.apply_attr(c, k, Some(v.clone()));
+        }
+    }
+    // 4. Reconcile CollectionService Tags.
+    let client_tags: Vec<String> = client
+        .world_mut()
+        .and_then(|w| match w.d().dom.get_by_ref(c)?.properties.get(&tags_key) {
+            Some(Variant::Tags(t)) => Some(t.iter().map(str::to_string).collect()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let server_tags: Vec<String> = match inst.properties.get(&tags_key) {
+        Some(Variant::Tags(t)) => t.iter().map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    for t in &client_tags {
+        if !server_tags.contains(t) {
+            client.apply_tag(c, t, false);
+        }
+    }
+    for t in &server_tags {
+        if !client_tags.contains(t) {
+            client.apply_tag(c, t, true);
+        }
+    }
+    let parent = client.world_mut().and_then(|w| w.d().dom.get_by_ref(c).map(|i| i.parent()));
+    if parent != Some(cp) {
+        client.apply_parent_replicated(c, cp);
+    }
+    if let Some(mut w) = client.world_mut() {
+        w.stitch.confirm_stitched(c);
+        w.predicted.client_made.remove(&c);
+    }
+    if !inst.children().is_empty() {
+        map.queue.push_front(Pending { seq, at: Instant::now(), kind: PendingKind::Attach { s: r, next: 0 } });
+    }
+    true
+}
+
 /// Brings over the server children of `s` from `next` on (each a whole
 /// small subtree, or a big one's root followed by its own pieces, so the
 /// client gets parents before children and siblings in order).
@@ -884,7 +1203,7 @@ fn attach(
 ) {
     let Some(cs) = map.s2c.get(&s).copied() else { return };
     let kids: Vec<Ref> = match server.dom.get_by_ref(s) {
-        Some(i) if replicated(server, s) => i.children().to_vec(),
+        Some(i) if replicated_for(server, s, map.for_player) => i.children().to_vec(),
         _ => return,
     };
     let mut k = next;
@@ -892,7 +1211,11 @@ fn attach(
     while k < kids.len() {
         let sc = kids[k];
         k += 1;
-        if map.s2c.contains_key(&sc) || !map.allowed(sc) || never_replicated(&server.dom, sc) {
+        if map.s2c.contains_key(&sc)
+            || !map.allowed(sc)
+            || never_replicated(&server.dom, sc)
+            || is_other_player_private(&server.dom, sc, map.for_player)
+        {
             continue;
         }
         if did && over(map) {
@@ -960,8 +1283,36 @@ fn apply_op(
             crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));
             // An Animator's track slot: stored without Changed (hidden,
             // NotScriptable), then the client's own tracks follow it.
+            if crate::anim_replicate::is_slot_origin_prop(&name).is_some()
+                && server.class_of(r).is_some_and(|k| k == "Animator")
+            {
+                return;
+            }
             if let Some(slot) = crate::anim_replicate::is_slot_prop(&name) {
                 if server.class_of(r).is_some_and(|k| k == "Animator") {
+                    if crate::anim_replicate::slot_origin(&server.dom, r, slot)
+                        .is_some_and(|origin| map.for_player == Some(origin))
+                    {
+                        // Originated from this client: never echo it back. If this
+                        // slot previously held a server-started track on this client,
+                        // clear it so that track stops cleanly.
+                        let id_key = ustr(&format!("AnimationId{slot}"));
+                        let had_track = client.world_mut().is_some_and(|mut w| {
+                            let Some(i) = w.dm().dom.get_by_ref_mut(c) else { return false };
+                            let non_empty = matches!(
+                                i.properties.get(&id_key),
+                                Some(Variant::String(s)) if !s.is_empty()
+                            );
+                            if non_empty {
+                                i.properties.insert(id_key, Variant::String(String::new()));
+                            }
+                            non_empty
+                        });
+                        if had_track {
+                            map.anim_dirty.push((c, slot));
+                        }
+                        return;
+                    }
                     if let Some(mut w) = client.world_mut() {
                         if let Some(i) = w.dm().dom.get_by_ref_mut(c) {
                             i.properties.insert(rbx_dom_weak::ustr(&name), v);
@@ -1061,7 +1412,7 @@ fn apply_op(
                 }
                 return;
             }
-            let visible = server.dom.get_by_ref(r).is_some() && replicated(server, r);
+            let visible = server.dom.get_by_ref(r).is_some() && replicated_for(server, r, map.for_player);
             let cp = map.s2c.get(&sp).copied();
             match (visible, map.s2c.get(&r).copied(), cp) {
                 (true, Some(c), Some(cp)) => {
@@ -1562,7 +1913,7 @@ mod tests {
         }
         c.dispatch();
         assert!(map.backlog() > 0, "2461 instances don't fit a 0.3 ms budget");
-        let msg = RemoteMsg { inst: Ref::none(), kind: crate::runtime::RemoteKind::Event, args: vec![] };
+        let msg = RemoteMsg { inst: Ref::none(), target: None, kind: crate::runtime::RemoteKind::Event, args: vec![] };
         assert!(map.gate_remotes(vec![msg]).is_empty(), "a remote waits for the replication before it");
         while map.backlog() > 0 && frames < 10_000 {
             frames += 1;
@@ -1636,7 +1987,7 @@ mod tests {
             assert_eq!(read(1), Some(value(10.0)));
             assert_eq!(read(35), Some(value(0.0)));
         }
-        let remote = RemoteMsg { inst: Ref::none(), kind: crate::runtime::RemoteKind::Event, args: vec![] };
+        let remote = RemoteMsg { inst: Ref::none(), target: None, kind: crate::runtime::RemoteKind::Event, args: vec![] };
         assert!(map.gate_remotes(vec![remote]).is_empty());
 
         d.dom.get_by_ref_mut(parts[35]).unwrap().properties.insert(ustr("CFrame"), value(20.0));
@@ -2081,5 +2432,140 @@ mod tests {
         sync(&s, &c, &mut map, false);
         assert_eq!(camera_paths(&c, "Local"), "Local.LocalPart,Workspace.Local");
         assert_eq!(camera_paths(&s, "Local"), "");
+    }
+
+    /// Multi-client replication: PlayerGui, Backpack, StarterGear and
+    /// PlayerScripts replicate ONLY to their owning Player, while the Player
+    /// itself, its leaderstats, and a Tool equipped into Workspace replicate
+    /// to every client (and unequipping back to Backpack removes it from other
+    /// clients).
+    #[test]
+    fn player_private_containers_do_not_replicate_to_other_clients() {
+        let mut sdoc = Document::new_place();
+        sdoc.ensure_services();
+        let root = sdoc.dom.root_ref();
+        let players = sdoc.find_child(root, "Players").unwrap();
+        let ws = sdoc.workspace().unwrap();
+
+        let (cdoc1, mut map1) = initial_client(&sdoc, "c1".into());
+        let (cdoc2, mut map2) = initial_client(&sdoc, "c2".into());
+
+        let s = Runtime::new().unwrap();
+        let mut sw0 = World::new(sdoc, crate::runtime::RunMode::Play);
+        sw0.side = crate::runtime::Side::Server;
+        sw0.has_peer = true;
+        s.enter(sw0);
+        s.bind_globals().unwrap();
+
+        let c1 = Runtime::new().unwrap();
+        let mut cw1 = World::new(cdoc1, crate::runtime::RunMode::Play);
+        cw1.side = crate::runtime::Side::Client;
+        cw1.has_peer = true;
+        c1.enter(cw1);
+        c1.bind_globals().unwrap();
+
+        let c2 = Runtime::new().unwrap();
+        let mut cw2 = World::new(cdoc2, crate::runtime::RunMode::Play);
+        cw2.side = crate::runtime::Side::Client;
+        cw2.has_peer = true;
+        c2.enter(cw2);
+        c2.bind_globals().unwrap();
+
+        let (p1, p2, tool, p1_bp, char1) = {
+            let mut sw = s.world_mut().unwrap();
+            let d = sw.dm();
+            let p1 = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Player1"));
+            let p1_gui = d.dom.insert(p1, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+            d.dom.insert(p1_gui, InstanceBuilder::new("ScreenGui").with_name("SecretHud1"));
+            let p1_bp = d.dom.insert(p1, InstanceBuilder::new("Backpack").with_name("Backpack"));
+            let tool = d.dom.insert(p1_bp, InstanceBuilder::new("Tool").with_name("Sword"));
+            d.dom.insert(p1, InstanceBuilder::new("StarterGear").with_name("StarterGear"));
+            let p1_stats = d.dom.insert(p1, InstanceBuilder::new("Folder").with_name("leaderstats"));
+            d.dom.insert(p1_stats, InstanceBuilder::new("IntValue").with_name("Score"));
+
+            let p2 = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Player2"));
+            let p2_gui = d.dom.insert(p2, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+            d.dom.insert(p2_gui, InstanceBuilder::new("ScreenGui").with_name("SecretHud2"));
+            d.dom.insert(p2, InstanceBuilder::new("Backpack").with_name("Backpack"));
+
+            let char1 = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Player1"));
+            sw.record(RepOp::Parent(p1));
+            sw.record(RepOp::Parent(p2));
+            sw.record(RepOp::Parent(char1));
+            (p1, p2, tool, p1_bp, char1)
+        };
+        map1.for_player = Some(p1);
+        map2.for_player = Some(p2);
+
+        // Fan out ops to both clients.
+        let ops = {
+            let mut sw = s.world_mut().unwrap();
+            std::mem::take(&mut sw.rep)
+        };
+        {
+            let sw = s.world_mut().unwrap();
+            apply(sw.d(), &c1, &mut map1, ops.clone());
+            apply(sw.d(), &c2, &mut map2, ops);
+        }
+        c1.dispatch();
+        c2.dispatch();
+
+        let check = |rt: &Runtime| -> String {
+            rt.lua.load(r#"
+                local ps = game:GetService("Players")
+                local p1, p2 = ps:FindFirstChild("Player1"), ps:FindFirstChild("Player2")
+                local c1 = workspace:FindFirstChild("Player1")
+                return table.concat({
+                    tostring(p1 ~= nil),
+                    tostring(p2 ~= nil),
+                    tostring(p1 and p1:FindFirstChild("PlayerGui") ~= nil),
+                    tostring(p1 and p1:FindFirstChild("Backpack") ~= nil),
+                    tostring(p1 and p1:FindFirstChild("StarterGear") ~= nil),
+                    tostring(p1 and p1:FindFirstChild("leaderstats") ~= nil),
+                    tostring(p2 and p2:FindFirstChild("PlayerGui") ~= nil),
+                    tostring(p2 and p2:FindFirstChild("Backpack") ~= nil),
+                    tostring(c1 and c1:FindFirstChild("Sword") ~= nil),
+                }, "|")
+            "#).eval().unwrap()
+        };
+
+        // Client 1 sees its own PlayerGui/Backpack/StarterGear, both Players, Player1's leaderstats,
+        // NOT Player2's PlayerGui/Backpack, and Sword is still in Backpack (not in Workspace.Player1).
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|false");
+        // Client 2 sees its own PlayerGui/Backpack, both Players, Player1's leaderstats,
+        // NOT Player1's PlayerGui/Backpack/StarterGear!
+        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|false");
+
+        // Equip Sword (move from Player1.Backpack -> Workspace.Player1): now BOTH clients see it!
+        {
+            let mut sw = s.world_mut().unwrap();
+            sw.dm().dom.transfer_within(tool, char1);
+            sw.record(RepOp::Parent(tool));
+        }
+        let ops = std::mem::take(&mut s.world_mut().unwrap().rep);
+        {
+            let sw = s.world_mut().unwrap();
+            apply(sw.d(), &c1, &mut map1, ops.clone());
+            apply(sw.d(), &c2, &mut map2, ops);
+        }
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|true");
+        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|true");
+
+        // Unequip Sword (move back to Player1.Backpack): Client 2 loses it, Client 1 keeps it in Backpack!
+        {
+            let mut sw = s.world_mut().unwrap();
+            sw.dm().dom.transfer_within(tool, p1_bp);
+            sw.record(RepOp::Parent(tool));
+        }
+        let ops = std::mem::take(&mut s.world_mut().unwrap().rep);
+        {
+            let sw = s.world_mut().unwrap();
+            apply(sw.d(), &c1, &mut map1, ops.clone());
+            apply(sw.d(), &c2, &mut map2, ops);
+        }
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|false");
+        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|false");
+        assert!(!map2.s2c.contains_key(&tool));
+        assert!(map1.s2c.contains_key(&tool));
     }
 }

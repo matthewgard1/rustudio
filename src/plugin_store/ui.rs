@@ -367,7 +367,7 @@ pub fn show_with_suite(
         });
     m.ui.open = open;
     details_window(ctx, m);
-    remove_confirm(ctx, m);
+    remove_confirm(ctx, m, client);
     import_window(ctx, m);
     actions
 }
@@ -651,7 +651,7 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
                     let mut auto = p.auto_update;
                     if ui.checkbox(&mut auto, RichText::new("Auto Update").small()).changed() {
                         if let Some(a) = p.asset_id {
-                            let _ = m.store.set_auto_update(a, auto);
+                            m.set_auto_update(client.clone(), a, auto);
                         }
                     }
                     if let Some(u) = &p.updated {
@@ -919,15 +919,15 @@ fn details_window(ctx: &egui::Context, m: &mut PluginManager) {
     }
 }
 
-fn remove_confirm(ctx: &egui::Context, m: &mut PluginManager) {
+fn remove_confirm(ctx: &egui::Context, m: &mut PluginManager, client: Option<SharedClient>) {
     let Some(a) = m.ui.confirm_remove else { return };
     let name = m.store.get(&super::cloud_id(a)).map(|p| p.name).unwrap_or_else(|| a.to_string());
     egui::Window::new("Uninstall Plugin").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         ui.label(format!("Uninstall {name}?"));
-        ui.label(RichText::new("Your Roblox account keeps it; install it again from Find Plugins.").small().color(theme::text_dim()));
+        ui.label(RichText::new("Your Roblox inventory keeps ownership; install it again anytime from Find Plugins.").small().color(theme::text_dim()));
         ui.horizontal(|ui| {
             if ui.button("Uninstall").clicked() {
-                m.remove(a);
+                m.remove(client, a);
                 m.ui.confirm_remove = None;
             }
             if ui.button("Cancel").clicked() {

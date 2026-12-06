@@ -611,6 +611,92 @@ pub fn highlight_with_theme(
     )
 }
 
+/// Scripts larger than this (or with a single line longer than
+/// `MAX_HIGHLIGHT_LINE_BYTES`, typical of minified/obfuscated Luau) bypass
+/// per-token `LayoutSection` splitting and render as a single plain-text
+/// section so opening them on mobile/WebAssembly does not blow up layout
+/// memory or stall the UI thread.
+const LARGE_SCRIPT_HIGHLIGHT_BYTES: usize = 64 * 1024;
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 4 * 1024;
+
+fn should_plain_highlight(src: &str) -> bool {
+    if src.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES {
+        return true;
+    }
+    src.as_bytes()
+        .split(|&b| b == b'\n')
+        .any(|line| line.len() > MAX_HIGHLIGHT_LINE_BYTES)
+}
+
+fn hash_str_u64(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// Builds the line-number gutter galley while coalescing consecutive lines of
+/// identical color into a single `LayoutSection` instead of one section per line.
+fn build_gutter_galley(
+    ui: &egui::Ui,
+    lines: usize,
+    digits: usize,
+    caret_line: Option<usize>,
+    line_sev: &HashMap<usize, runtime::DiagSeverity>,
+    font: &FontId,
+    script_theme: &ResolvedScriptTheme,
+) -> Arc<egui::Galley> {
+    let mut gutter = LayoutJob::default();
+    let mut run = String::new();
+    let mut run_color: Option<Color32> = None;
+    let err_col = theme::error();
+    let warn_col = theme::warn();
+    for n in 1..=lines {
+        let c = match line_sev.get(&n) {
+            Some(runtime::DiagSeverity::Error) => err_col,
+            Some(runtime::DiagSeverity::Warning) => warn_col,
+            None if caret_line == Some(n) => script_theme.gutter_active_fg,
+            None => script_theme.gutter_fg,
+        };
+        if let Some(prev) = run_color {
+            if prev != c {
+                gutter.append(
+                    &run,
+                    0.0,
+                    TextFormat {
+                        font_id: font.clone(),
+                        color: prev,
+                        ..Default::default()
+                    },
+                );
+                run.clear();
+                run_color = Some(c);
+            }
+        } else {
+            run_color = Some(c);
+        }
+        use std::fmt::Write;
+        let _ = write!(run, "{n:>digits$}");
+        if n != lines {
+            run.push('\n');
+        }
+    }
+    if let Some(prev) = run_color {
+        if !run.is_empty() {
+            gutter.append(
+                &run,
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: prev,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    ui.fonts_mut(|f| f.layout_job(gutter))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn highlight_with_theme_and_swatches(
     src: &str,
@@ -624,15 +710,54 @@ fn highlight_with_theme_and_swatches(
     st: &ResolvedScriptTheme,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
+    if should_plain_highlight(src) {
+        let plain = st.style_for(Tok::Plain);
+        job.append(
+            src,
+            0.0,
+            TextFormat {
+                font_id: font,
+                color: plain.color,
+                ..Default::default()
+            },
+        );
+        return job;
+    }
     let starts = if diags.is_empty() { Vec::new() } else { line_starts(src) };
     let spans: Vec<(std::ops::Range<usize>, runtime::DiagSeverity)> = diags
         .iter()
         .filter_map(|d| diag_span(src, &starts, d).map(|r| (r, d.severity)))
         .collect();
     let bold_font = FontId::new(font.size, egui::FontFamily::Name("mono-bold".into()));
+    let has_overlays = !spans.is_empty() || bracket_pair.is_some() || !search_matches.is_empty();
 
     for (range, tok) in tokenize_highlight(src) {
         let style = st.style_for(tok);
+        if !has_overlays {
+            if range.start == range.end {
+                continue;
+            }
+            let underline = if style.underline {
+                Stroke::new(1.0, style.color)
+            } else {
+                Stroke::NONE
+            };
+            let fmt = TextFormat {
+                font_id: if style.bold { bold_font.clone() } else { font.clone() },
+                color: style.color,
+                italics: style.italic,
+                underline,
+                background: Color32::TRANSPARENT,
+                ..Default::default()
+            };
+            let leading_space = if swatch_slot_w > 0.0 && swatch_starts.binary_search(&range.start).is_ok() {
+                swatch_slot_w
+            } else {
+                0.0
+            };
+            job.append(&src[range.start..range.end], leading_space, fmt);
+            continue;
+        }
         let mut cuts = vec![range.start, range.end];
         for (e, _) in &spans {
             if e.end <= range.start || e.start >= range.end {
@@ -799,6 +924,8 @@ pub struct ScriptBuf {
     last_scroll_y: f32,
     last_code_height: f32,
     pending_scroll_y: Option<f32>,
+    cached_galley: Option<(u64, Arc<egui::Galley>)>,
+    cached_gutter: Option<(u64, Arc<egui::Galley>)>,
 }
 
 #[derive(Default)]
@@ -889,6 +1016,8 @@ impl Editor {
             last_scroll_y: 0.0,
             last_code_height: 0.0,
             pending_scroll_y: None,
+            cached_galley: None,
+            cached_gutter: None,
         });
         let chars: Vec<char> = buf.text.chars().collect();
         let len = chars.len();
@@ -1081,6 +1210,8 @@ impl Editor {
             last_scroll_y: 0.0,
             last_code_height: 0.0,
             pending_scroll_y: None,
+            cached_galley: None,
+            cached_gutter: None,
         });
         let editor_id = egui::Id::new(("script_text", r));
         let mut goto = self.scripts.goto.get(&r).copied();
@@ -1743,30 +1874,50 @@ impl Editor {
             .show(&mut code_ui, |ui| {
                 scroll_clip = Some(ui.clip_rect());
                 ui.horizontal_top(|ui| {
-                    // Line numbers + Team Create draft diff gutter
+                    // Line numbers + Team Create draft diff gutter (coalesced by color & cached across frames).
                     let lines = buf.text.split('\n').count().max(1);
                     let digits = lines.to_string().len().max(2);
                     let caret_line = Some(buf.last_cursor.0);
-                    let mut gutter = LayoutJob::default();
-                    for n in 1..=lines {
-                        let c = match line_sev.get(&n) {
-                            Some(runtime::DiagSeverity::Error) => theme::error(),
-                            Some(runtime::DiagSeverity::Warning) => theme::warn(),
-                            None if caret_line == Some(n) => script_theme.gutter_active_fg,
-                            None => script_theme.gutter_fg,
-                        };
-                        let nl = if n == lines { "" } else { "\n" };
-                        gutter.append(
-                            &format!("{n:>digits$}{nl}"),
-                            0.0,
-                            TextFormat {
-                                font_id: font.clone(),
-                                color: c,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    let galley = ui.fonts_mut(|f| f.layout_job(gutter));
+                    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+                    let atlas_gen = ui.ctx().fonts(|f| f.font_atlas_generation());
+                    let font_pack_rev = rustudio_engine::ti::font_pack_rev();
+                    let gutter_key = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        lines.hash(&mut h);
+                        caret_line.hash(&mut h);
+                        font.size.to_bits().hash(&mut h);
+                        ppp_bits.hash(&mut h);
+                        atlas_gen.hash(&mut h);
+                        font_pack_rev.hash(&mut h);
+                        script_theme.gutter_fg.to_array().hash(&mut h);
+                        script_theme.gutter_active_fg.to_array().hash(&mut h);
+                        theme::error().to_array().hash(&mut h);
+                        theme::warn().to_array().hash(&mut h);
+                        let mut sev_entries: Vec<(usize, u8)> = line_sev
+                            .iter()
+                            .map(|(&ln, s)| (ln, match s {
+                                runtime::DiagSeverity::Error => 1u8,
+                                runtime::DiagSeverity::Warning => 2u8,
+                            }))
+                            .collect();
+                        sev_entries.sort_unstable();
+                        sev_entries.hash(&mut h);
+                        h.finish()
+                    };
+                    let galley = if let Some((k, ref g)) = buf.cached_gutter {
+                        if k == gutter_key {
+                            Arc::clone(g)
+                        } else {
+                            let g = build_gutter_galley(ui, lines, digits, caret_line, &line_sev, &font, &script_theme);
+                            buf.cached_gutter = Some((gutter_key, Arc::clone(&g)));
+                            g
+                        }
+                    } else {
+                        let g = build_gutter_galley(ui, lines, digits, caret_line, &line_sev, &font, &script_theme);
+                        buf.cached_gutter = Some((gutter_key, Arc::clone(&g)));
+                        g
+                    };
                     let (rect, gutter_resp) = ui.allocate_exact_size(
                         egui::vec2(galley.size().x + 14.0, galley.size().y.max(row_h)),
                         egui::Sense::hover(),
@@ -1816,11 +1967,16 @@ impl Editor {
                         }
                     }
 
-                    if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
+                    let plain_large = should_plain_highlight(&buf.text);
+                    if plain_large {
+                        buf.color_swatches.clear();
+                        buf.color_swatches_for = None;
+                    } else if buf.color_swatches_for.as_deref() != Some(buf.text.as_str()) {
                         buf.color_swatches = color_swatches::find_swatches(&buf.text);
                         buf.color_swatches_for = Some(buf.text.clone());
                     }
-                    let pre_layouter_text = buf.text.clone();
+                    let pre_text_len = buf.text.len();
+                    let pre_text_hash = hash_str_u64(&buf.text);
                     let pre_swatch_starts: Vec<usize> =
                         buf.color_swatches.iter().map(|s| s.range.start).collect();
                     let pre_edit_text = if buf.active_snippet.is_some() {
@@ -1828,18 +1984,72 @@ impl Editor {
                     } else {
                         None
                     };
+                    let layout_meta_hash = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        wrap.hash(&mut h);
+                        font.size.to_bits().hash(&mut h);
+                        ppp_bits.hash(&mut h);
+                        atlas_gen.hash(&mut h);
+                        font_pack_rev.hash(&mut h);
+                        swatch_slot_w.to_bits().hash(&mut h);
+                        script_theme.background.to_array().hash(&mut h);
+                        script_theme.style_for(Tok::Plain).color.to_array().hash(&mut h);
+                        script_theme.style_for(Tok::Keyword).color.to_array().hash(&mut h);
+                        script_theme.style_for(Tok::Str).color.to_array().hash(&mut h);
+                        script_theme.style_for(Tok::Comment).color.to_array().hash(&mut h);
+                        script_theme.search_match_bg.to_array().hash(&mut h);
+                        script_theme.search_active_bg.to_array().hash(&mut h);
+                        script_theme.bracket_match_bg.to_array().hash(&mut h);
+                        for d in &all_diags {
+                            d.line.hash(&mut h);
+                            d.col.hash(&mut h);
+                            d.end_col.hash(&mut h);
+                            std::mem::discriminant(&d.severity).hash(&mut h);
+                        }
+                        if let Some((b1, b2)) = &bracket_pair {
+                            (b1.start, b1.end, b2.start, b2.end).hash(&mut h);
+                        }
+                        for m in &search_matches {
+                            (m.start, m.end).hash(&mut h);
+                        }
+                        active_match.hash(&mut h);
+                        h.finish()
+                    };
+                    let mut cached_galley = buf.cached_galley.take();
                     let mut layouter = |ui: &egui::Ui,
                                         text: &dyn egui::TextBuffer,
                                         wrap_w: f32|
                      -> Arc<egui::Galley> {
                         let s = text.as_str();
+                        let s_hash = hash_str_u64(s);
+                        let same_as_pre = s.len() == pre_text_len && s_hash == pre_text_hash;
                         let dynamic_starts;
-                        let starts: &[usize] = if s == pre_layouter_text {
+                        let starts: &[usize] = if same_as_pre {
                             &pre_swatch_starts
+                        } else if should_plain_highlight(s) {
+                            &[]
                         } else {
                             dynamic_starts = color_swatches::find_swatch_starts(s);
                             &dynamic_starts
                         };
+                        let key = {
+                            use std::hash::{Hash, Hasher};
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            layout_meta_hash.hash(&mut h);
+                            s.len().hash(&mut h);
+                            s_hash.hash(&mut h);
+                            if wrap {
+                                wrap_w.to_bits().hash(&mut h);
+                            }
+                            starts.hash(&mut h);
+                            h.finish()
+                        };
+                        if let Some((k, ref g)) = cached_galley {
+                            if k == key {
+                                return Arc::clone(g);
+                            }
+                        }
                         let mut job = highlight_with_theme_and_swatches(
                             s,
                             &all_diags,
@@ -1854,7 +2064,9 @@ impl Editor {
                         if wrap {
                             job.wrap.max_width = wrap_w;
                         }
-                        ui.fonts_mut(|f| f.layout_job(job))
+                        let g = ui.fonts_mut(|f| f.layout_job(job));
+                        cached_galley = Some((key, Arc::clone(&g)));
+                        g
                     };
                     let out = egui::TextEdit::multiline(&mut buf.text)
                         .id(editor_id)
@@ -1866,6 +2078,7 @@ impl Editor {
                         .drag_to_select(if mobile { Some(self.mobile_ui.script_touch_select) } else { None })
                         .layouter(&mut layouter)
                         .show(ui);
+                    buf.cached_galley = cached_galley;
                     let resp = out.response.response;
                     // While mobile Text Select mode is active, suppress IME output so
                     // dragging to highlight code never pops up the soft keyboard mid-selection.
@@ -3536,5 +3749,179 @@ mod tests {
         assert_eq!(redone.1, "local c = Color3.fromRGB(128, 200, 255)\nprint(c)");
         st.set_undoer(undoer);
         st.store(&ctx, editor_id);
+    }
+
+    #[test]
+    fn large_and_minified_scripts_collapse_to_single_plain_section() {
+        let normal = "local x = 1\nprint(x)\n";
+        assert!(!should_plain_highlight(normal));
+        let st = ResolvedScriptTheme::active();
+        let job_normal = highlight_with_theme_and_swatches(
+            normal,
+            &[],
+            None,
+            &[],
+            None,
+            &[],
+            0.0,
+            FontId::monospace(13.0),
+            &st,
+        );
+        assert!(job_normal.sections.len() > 1);
+
+        // Single huge line (minified/obfuscated Luau) collapses to 1 LayoutSection.
+        let minified = format!("local t = {{{}}}", "1,".repeat(3000));
+        assert!(should_plain_highlight(&minified));
+        let job_min = highlight_with_theme_and_swatches(
+            &minified,
+            &[],
+            None,
+            &[],
+            None,
+            &[],
+            0.0,
+            FontId::monospace(13.0),
+            &st,
+        );
+        assert_eq!(job_min.sections.len(), 1);
+        assert_eq!(job_min.text, minified);
+
+        // Total size > 64 KiB collapses to 1 LayoutSection.
+        let huge = "local a = 1\n".repeat(6000);
+        assert!(huge.len() > LARGE_SCRIPT_HIGHLIGHT_BYTES);
+        assert!(should_plain_highlight(&huge));
+        let job_huge = highlight_with_theme_and_swatches(
+            &huge,
+            &[],
+            None,
+            &[],
+            None,
+            &[],
+            0.0,
+            FontId::monospace(13.0),
+            &st,
+        );
+        assert_eq!(job_huge.sections.len(), 1);
+    }
+
+    #[test]
+    fn font_atlas_rebuild_invalidates_cached_script_galleys() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ws = app
+            .ed
+            .game
+            .doc
+            .find_child(app.ed.game.doc.dom.root_ref(), "Workspace")
+            .expect("Workspace");
+        let script = app.ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_name("AtlasTest")
+                .with_property("Source", "local x = 1\nprint(x)\n"),
+        );
+
+        let draw_frame = |app: &mut crate::app::RustudioApp| {
+            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.ed.script_tab_ui(ui, script);
+                });
+            });
+            full.textures_delta.clear();
+        };
+
+        draw_frame(&mut app);
+        let (galley_k1, galley_1) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_galley.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_galley populated");
+        let (gutter_k1, gutter_1) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_gutter.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_gutter populated");
+
+        // Second unchanged frame reuses both cached galleys.
+        draw_frame(&mut app);
+        let (galley_k2, galley_2) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_galley.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_galley still populated");
+        let (gutter_k2, gutter_2) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_gutter.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_gutter still populated");
+        assert_eq!(galley_k1, galley_k2);
+        assert!(Arc::ptr_eq(&galley_1, &galley_2));
+        assert_eq!(gutter_k1, gutter_k2);
+        assert!(Arc::ptr_eq(&gutter_1, &gutter_2));
+
+        // Adding a font rebuilds egui's font atlas (bumping font_atlas_generation);
+        // both script galley caches must miss and re-layout against the new atlas.
+        let base = ctx.fonts(|f| f.definitions().font_data.values().next().unwrap().clone());
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            "test:script_atlas_rebuild",
+            (*base).clone(),
+            vec![egui::epaint::text::InsertFontFamily {
+                family: egui::FontFamily::Name("test:script_atlas_rebuild".into()),
+                priority: egui::epaint::text::FontPriority::Highest,
+            }],
+        ));
+
+        draw_frame(&mut app);
+        let (galley_k3, galley_3) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_galley.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_galley rebuilt");
+        let (gutter_k3, gutter_3) = app
+            .ed
+            .scripts
+            .bufs
+            .get(&script)
+            .and_then(|b| b.cached_gutter.as_ref())
+            .map(|(k, g)| (*k, Arc::clone(g)))
+            .expect("cached_gutter rebuilt");
+        assert_ne!(
+            galley_k1, galley_k3,
+            "rebuilding the font atlas must invalidate cached_galley key"
+        );
+        assert!(
+            !Arc::ptr_eq(&galley_1, &galley_3),
+            "rebuilding the font atlas must replace cached_galley with freshly laid-out UVs"
+        );
+        assert_ne!(
+            gutter_k1, gutter_k3,
+            "rebuilding the font atlas must invalidate cached_gutter key"
+        );
+        assert!(
+            !Arc::ptr_eq(&gutter_1, &gutter_3),
+            "rebuilding the font atlas must replace cached_gutter with freshly laid-out UVs"
+        );
     }
 }

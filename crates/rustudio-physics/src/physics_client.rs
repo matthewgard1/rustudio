@@ -56,9 +56,9 @@ pub struct ClientSim {
     /// it's held, since the hand moving their held end is no contact or write that
     /// would wake them (a hanging lantern stayed hanging where it fell asleep).
     keep_awake: Vec<Ref>,
-    /// Client Document journal cursor for incremental detection of client-owned
-    /// unanchored BaseParts before `self.physics` is lazily created.
-    scan_pos: u64,
+    /// Whether the initial scan for client-owned unanchored BaseParts ran on
+    /// `scan_doc` (tracked incrementally via filtered `Reader::ClientSim`).
+    scan_doc: u64,
     scanned: bool,
     /// Replicated parts whose Client `Anchored` was edited to `false` while
     /// Server `Anchored` is `true`: simulated locally as dynamic bodies.
@@ -162,7 +162,7 @@ impl ClientSim {
         // Use the document journal incrementally after the initial scan to avoid
         // periodically walking 100k+ Workspace instances.
         if self.physics.is_none() {
-            let is_local_part = |r: Ref| -> bool {
+            let is_local_part = |cd: &Document, r: Ref| -> bool {
                 if is_local_unanchored(sd, cd, c2s, r) {
                     return true;
                 }
@@ -171,40 +171,42 @@ impl ClientSim {
                     && (!matches!(cd.prop(r, "Anchored"), Some(Variant::Bool(true)))
                         || !matches!(cd.prop(r, "CanCollide"), Some(Variant::Bool(false))))
             };
-            let has_local_part = if !self.scanned {
+            let has_local_part = if !self.scanned || self.scan_doc != cd.id {
                 self.scanned = true;
-                self.scan_pos = cd.journal_end();
+                self.scan_doc = cd.id;
+                cd.discard_marks_for(doc::Reader::ClientSim);
                 cd.workspace().is_some_and(|ws| {
-                    cd.dom.descendants_of(ws).any(|i| is_local_part(i.referent()))
+                    cd.dom.descendants_of(ws).any(|i| is_local_part(cd, i.referent()))
                 })
             } else {
                 let vel_hit = !vel.is_empty()
                     && cd.workspace().is_some_and(|ws| {
-                        vel.iter().any(|(r, _)| cd.is_ancestor(ws, *r) && is_local_part(*r))
+                        vel.iter().any(|(r, _)| cd.is_ancestor(ws, *r) && is_local_part(cd, *r))
                     });
-                let end = cd.journal_end();
+                let marks = cd.marks_for(doc::Reader::ClientSim);
                 let journal_hit = !vel_hit
-                    && end != self.scan_pos
-                    && match cd.marks_since(self.scan_pos) {
-                        Some(marks) => cd.workspace().is_some_and(|ws| {
-                            marks.iter().any(|m| match *m {
-                                doc::Mark::Tree(t) => {
-                                    cd.is_ancestor(ws, t)
-                                        && cd.dom.descendants_of(t).any(|i| is_local_part(i.referent()))
-                                }
-                                doc::Mark::Prop(r, key)
-                                    if key.as_str() == "Anchored" || key.as_str() == "CanCollide" =>
-                                {
-                                    cd.is_ancestor(ws, r) && is_local_part(r)
-                                }
-                                _ => false,
-                            })
-                        }),
-                        None => cd.workspace().is_some_and(|ws| {
-                            cd.dom.descendants_of(ws).any(|i| is_local_part(i.referent()))
+                    && match marks {
+                        doc::Marks::Some(marks) => {
+                            !marks.is_empty()
+                                && cd.workspace().is_some_and(|ws| {
+                                    marks.iter().any(|m| match *m {
+                                        doc::Mark::Tree(t) => {
+                                            cd.is_ancestor(ws, t)
+                                                && cd.dom.descendants_of(t).any(|i| is_local_part(cd, i.referent()))
+                                        }
+                                        doc::Mark::Prop(r, key)
+                                            if key.as_str() == "Anchored" || key.as_str() == "CanCollide" =>
+                                        {
+                                            cd.is_ancestor(ws, r) && is_local_part(cd, r)
+                                        }
+                                        _ => false,
+                                    })
+                                })
+                        }
+                        doc::Marks::All => cd.workspace().is_some_and(|ws| {
+                            cd.dom.descendants_of(ws).any(|i| is_local_part(cd, i.referent()))
                         }),
                     };
-                self.scan_pos = end;
                 vel_hit || journal_hit
             };
             if !has_local_part {

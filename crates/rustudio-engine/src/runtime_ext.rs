@@ -384,9 +384,7 @@ pub const METHODS: &[(&str, &str)] = &[
 /// Methods written in Lua (library.luau).
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("PreloadAsync", "ContentProvider"),
-    #[cfg(target_arch = "wasm32")]
     ("CreateMeshPartAsync", "AssetService"),
-    #[cfg(target_arch = "wasm32")]
     ("CreateMeshPartAsync", "InsertService"),
     ("AdvanceToNextPageAsync", "Pages"),
     ("RegisterCollisionGroup", "WorldRoot"),
@@ -424,6 +422,10 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetButton", "ContextActionService"),
     ("Emit", "ParticleEmitter"),
     ("Clear", "ParticleEmitter"),
+    ("FastForward", "ParticleEmitter"),
+    ("FastForward", "Fire"),
+    ("FastForward", "Smoke"),
+    ("FastForward", "Sparkles"),
     ("SetTitle", "ContextActionService"),
     ("SetDescription", "ContextActionService"),
     ("SetImage", "ContextActionService"),
@@ -1429,9 +1431,42 @@ struct QueryCache {
     queued_at: Vec<(u32, u32)>,
     /// The current sync (`queued_at`).
     stamp: u32,
+    /// Reusable scratch buffer for grid cell lookups in rays & overlaps.
+    scratch_refs: Vec<(Ref, u32)>,
+    /// Per-query dedup stamp (parallel to `parts`) for overlap queries.
+    seen_at: Vec<u32>,
+    seen_stamp: u32,
+    /// Cached uncollidable group names per CollisionGroup, keyed by
+    /// `CollisionGroups::version` so hot raycasts avoid locking/allocating.
+    skip_groups_ver: u64,
+    skip_groups_cache: HashMap<String, Option<std::rc::Rc<Vec<String>>>>,
 }
 
 impl QueryCache {
+    /// Read-only BasePart check (avoids mutating caches during read-only rays).
+    fn is_part_readonly(&self, d: &Document, r: Ref) -> bool {
+        if let Some(&p) = self.part_refs.get(&r) {
+            return p;
+        }
+        let Some(inst) = d.dom.get_by_ref(r) else { return false };
+        let class = inst.class;
+        if let Some(&p) = self.part_classes.get(&class) {
+            return p;
+        }
+        class != "Terrain" && doc::is_a(class.as_str(), "BasePart")
+    }
+
+    fn next_seen_stamp(&mut self) -> u32 {
+        self.seen_stamp = self.seen_stamp.wrapping_add(1);
+        if self.seen_stamp == 0 {
+            self.seen_at.fill(0);
+            self.seen_stamp = 1;
+        }
+        if self.seen_at.len() < self.parts.len() {
+            self.seen_at.resize(self.parts.len(), 0);
+        }
+        self.seen_stamp
+    }
     /// Whether `r` is a BasePart other than Terrain (what `qpart` can list).
     fn is_part(&mut self, d: &Document, r: Ref) -> bool {
         if let Some(&p) = self.part_refs.get(&r) {
@@ -1786,6 +1821,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
             thread_local!(static NAMES: [rbx_dom_weak::Ustr; 6] =
                 ["CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape"].map(rbx_dom_weak::ustr));
             let [n_cf, n_size, n_collide, n_query, n_smooth, n_shape] = NAMES.with(|k| *k);
+            let ws = d.workspace();
             for mark in m {
                 match mark {
                     doc::Mark::Prop(r, name) => {
@@ -1819,8 +1855,13 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                                     c.queued.push((i, bit));
                                 }
                             } else if c.is_part(d, r) {
-                                // Not a query part yet: checked in full.
-                                touched.insert(r);
+                                // Only parts actually under Workspace can enter
+                                // the query cache (off-tree probes like NavGrid's
+                                // unparented box mutate CFrame/Size millions of
+                                // times without ever entering Workspace).
+                                if ws.is_some_and(|ws| d.is_ancestor(ws, r)) {
+                                    touched.insert(r);
+                                }
                             }
                         }
                         if bit == 0 && name == n_smooth {
@@ -1930,14 +1971,102 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
     Ok(c.parts.clone())
 }
 
+/// Small-vector-optimized set of filter roots: avoids heap allocation for
+/// 0..=4 instances (99.9% of RaycastParams / OverlapParams queries).
+enum FilterRefs {
+    Small([Ref; 4], u8),
+    Large(rustc_hash::FxHashSet<Ref>),
+}
+
+impl FilterRefs {
+    fn empty() -> Self {
+        FilterRefs::Small([Ref::none(); 4], 0)
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            FilterRefs::Small(_, n) => *n == 0,
+            FilterRefs::Large(s) => s.is_empty(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            FilterRefs::Small(_, n) => *n as usize,
+            FilterRefs::Large(s) => s.len(),
+        }
+    }
+
+    fn small_slice(&self) -> Option<&[Ref]> {
+        match self {
+            FilterRefs::Small(arr, n) => Some(&arr[..*n as usize]),
+            FilterRefs::Large(_) => None,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, r: &Ref) -> bool {
+        match self {
+            FilterRefs::Small(arr, n) => arr[..*n as usize].contains(r),
+            FilterRefs::Large(s) => s.contains(r),
+        }
+    }
+
+    fn insert(&mut self, r: Ref) {
+        match self {
+            FilterRefs::Small(arr, n) => {
+                let len = *n as usize;
+                if arr[..len].contains(&r) {
+                    return;
+                }
+                if len < 4 {
+                    arr[len] = r;
+                    *n += 1;
+                } else {
+                    let mut set: rustc_hash::FxHashSet<Ref> =
+                        arr.iter().copied().collect();
+                    set.insert(r);
+                    *self = FilterRefs::Large(set);
+                }
+            }
+            FilterRefs::Large(s) => {
+                s.insert(r);
+            }
+        }
+    }
+
+    fn from_iter_refs(iter: impl IntoIterator<Item = Ref>) -> Self {
+        let mut out = FilterRefs::empty();
+        for r in iter {
+            out.insert(r);
+        }
+        out
+    }
+
+    fn for_each(&self, mut f: impl FnMut(Ref)) {
+        match self {
+            FilterRefs::Small(arr, n) => {
+                for &r in &arr[..*n as usize] {
+                    f(r);
+                }
+            }
+            FilterRefs::Large(s) => {
+                for &r in s {
+                    f(r);
+                }
+            }
+        }
+    }
+}
+
 /// Include / exclude filter by instance and descendants.
 struct Filter {
-    list: rustc_hash::FxHashSet<Ref>,
+    list: FilterRefs,
     include: bool,
     respect_collide: bool,
     /// Collision groups that don't collide with the query's CollisionGroup
     /// (PhysicsService:CollisionGroupSetCollidable): their parts are passed.
-    skip_groups: HashSet<String>,
+    skip_groups: Option<std::rc::Rc<Vec<String>>>,
     /// RaycastParams.IgnoreWater (and the legacy ignoreWater argument):
     /// rays and shapecasts pass through water terrain.
     ignore_water: bool,
@@ -1946,18 +2075,29 @@ struct Filter {
 impl Filter {
     fn none() -> Filter {
         Filter {
-            list: Default::default(),
+            list: FilterRefs::empty(),
             include: false,
             respect_collide: false,
-            skip_groups: HashSet::new(),
+            skip_groups: None,
             ignore_water: false,
         }
     }
 
+    #[inline]
     fn passes(&self, d: &Document, r: Ref) -> bool {
-        if !self.skip_groups.is_empty() {
-            if let Some(Variant::String(g)) = d.prop(r, "CollisionGroup") {
-                if self.skip_groups.contains(&g) {
+        if let Some(skip) = &self.skip_groups {
+            if !skip.is_empty() {
+                thread_local!(static K_CG: rbx_dom_weak::Ustr = rbx_dom_weak::ustr("CollisionGroup"));
+                let cg_key = K_CG.with(|k| *k);
+                let g = d
+                    .dom
+                    .get_by_ref(r)
+                    .and_then(|i| match i.properties.get(&cg_key) {
+                        Some(Variant::String(s)) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("Default");
+                if skip.iter().any(|s| s.as_str() == g) {
                     return false;
                 }
             }
@@ -1983,37 +2123,66 @@ impl Filter {
 fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
     // RaycastParams / OverlapParams: read in place (each field through
     // __index was most of a short ray's cost).
-    let fast = match v {
-        Value::UserData(u) => u
-            .borrow::<crate::ltypes::LRaycastParams>()
-            .ok()
-            .map(|p| (params_filter_of(&p.0), p.0.collision_group.clone()))
-            .or_else(|| {
-                u.borrow::<crate::ltypes::LOverlapParams>()
-                    .ok()
-                    .map(|p| (params_filter_of(&p.0), p.0.collision_group.clone()))
-            }),
-        _ => None,
-    };
-    let (mut f, group) = match fast {
-        Some(x) => x,
-        None => {
+    let mut group_owned: Option<String> = None;
+    let mut f = match v {
+        Value::UserData(u) => {
+            if let Ok(p) = u.borrow::<crate::ltypes::LRaycastParams>() {
+                if !p.0.collision_group.is_empty() && p.0.collision_group != "Default" {
+                    group_owned = Some(p.0.collision_group.clone());
+                }
+                params_filter_of(&p.0)
+            } else if let Ok(p) = u.borrow::<crate::ltypes::LOverlapParams>() {
+                if !p.0.collision_group.is_empty() && p.0.collision_group != "Default" {
+                    group_owned = Some(p.0.collision_group.clone());
+                }
+                params_filter_of(&p.0)
+            } else {
+                let f = params_filter(v);
+                if let Value::String(s) = ud_value(v, "CollisionGroup") {
+                    if let Ok(st) = s.to_str() {
+                        if !st.is_empty() && &*st != "Default" {
+                            group_owned = Some(st.to_string());
+                        }
+                    }
+                }
+                f
+            }
+        }
+        _ => {
             let f = params_filter(v);
-            let group = match ud_value(v, "CollisionGroup") {
-                Value::String(s) => s.to_str().map(|s| s.to_string()).unwrap_or_default(),
-                _ => String::new(),
-            };
-            (f, group)
+            if let Value::String(s) = ud_value(v, "CollisionGroup") {
+                if let Ok(st) = s.to_str() {
+                    if !st.is_empty() && &*st != "Default" {
+                        group_owned = Some(st.to_string());
+                    }
+                }
+            }
+            f
         }
     };
-    let group = if group.is_empty() {
-        "Default".to_string()
-    } else {
-        group
-    };
+    let group: &str = group_owned.as_deref().unwrap_or("Default");
     if let Ok(w) = world(lua) {
         if let Ok(g) = w.groups.lock() {
-            f.skip_groups.extend(g.uncollidable_with(&group));
+            let ver = g.version;
+            if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+                if c.skip_groups_ver != ver {
+                    c.skip_groups_ver = ver;
+                    c.skip_groups_cache.clear();
+                }
+                if let Some(cached) = c.skip_groups_cache.get(group) {
+                    f.skip_groups = cached.clone();
+                } else {
+                    let list = g.uncollidable_with(group);
+                    let entry = (!list.is_empty()).then(|| std::rc::Rc::new(list));
+                    c.skip_groups_cache.insert(group.to_string(), entry.clone());
+                    f.skip_groups = entry;
+                }
+            } else {
+                let list = g.uncollidable_with(group);
+                if !list.is_empty() {
+                    f.skip_groups = Some(std::rc::Rc::new(list));
+                }
+            }
         }
     }
     f
@@ -2022,18 +2191,16 @@ fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
 /// `params_filter` from the params' own fields (what their getters return).
 fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
     Filter {
-        list: q.filter.iter().filter_map(opt_inst).collect(),
+        list: FilterRefs::from_iter_refs(q.filter.iter().filter_map(opt_inst)),
         include: q.is_include(),
         respect_collide: q.respect_can_collide,
-        skip_groups: HashSet::new(),
+        skip_groups: None,
         ignore_water: q.ignore_water,
     }
 }
 
 fn params_filter(v: &Value) -> Filter {
-    let list: rustc_hash::FxHashSet<Ref> = refs_in(&ud_value(v, "FilterDescendantsInstances"))
-        .into_iter()
-        .collect();
+    let list = FilterRefs::from_iter_refs(refs_in(&ud_value(v, "FilterDescendantsInstances")));
     let include = opt_ud::<LEnumItem>(&ud_value(v, "FilterType"))
         .is_some_and(|e| matches!(e.name.as_str(), "Include" | "Whitelist"));
     let respect_collide = matches!(ud_value(v, "RespectCanCollide"), Value::Boolean(true));
@@ -2042,7 +2209,7 @@ fn params_filter(v: &Value) -> Filter {
         list,
         include,
         respect_collide,
-        skip_groups: HashSet::new(),
+        skip_groups: None,
         ignore_water,
     }
 }
@@ -2303,63 +2470,114 @@ fn cast_swept_once(
     // Along the ray a few grid cells at a time; stop once a hit is nearer
     // than the next stretch.
     let parts_scope = rustudio_core::bench::scope("ray_parts");
+    if filter.include && filter.list.is_empty() {
+        return Ok(None);
+    }
     {
         let _q = rustudio_core::bench::scope("ray_query_sync");
         query_parts(lua)?;
     }
-    let step = mech::QUERY_GRID_CELL * 4.0;
-    let mut t0 = 0.0f32;
-    let mut scanned_all = false;
-    let mut refs: Vec<(Ref, u32)> = Vec::new();
-    let mut big_done = false;
-    let ray_lo = origin.min(origin + dir) - grow;
-    let ray_hi = origin.max(origin + dir) + grow;
-    while t0 < len && !scanned_all {
-        let t1 = (t0 + step).min(len);
-        let (a, b) = (ray.at(t0), ray.at(t1));
+    let mut skip_terrain = false;
+    {
         let w = world(lua)?;
         let d = w.d();
-        let c = lua.app_data_ref::<QueryCache>();
-        refs.clear();
-        let gridded = c.as_ref().is_some_and(|c| c.grid.in_box_into(a.min(b) - grow, a.max(b) + grow, &mut refs));
-        match (gridded, c.as_ref()) {
-            (true, Some(c)) => {
-                // Parts too big for the grid: once per ray, AABB-culled against the ray box.
-                if !big_done {
-                    big_done = true;
-                    refs.extend(c.grid.big.iter().filter_map(|(r, (plo, phi))| {
-                        let overlap = !(plo.is_finite() && phi.is_finite())
-                            || (plo.x <= ray_hi.x
-                                && phi.x >= ray_lo.x
-                                && plo.y <= ray_hi.y
-                                && phi.y >= ray_lo.y
-                                && plo.z <= ray_hi.z
-                                && phi.z >= ray_lo.z);
-                        overlap.then_some((*r, u32::MAX))
-                    }));
-                }
-                for &(r, hint) in &refs {
-                    if let Some(p) = c.part(r, hint) {
-                        test(p, d, &mut best);
+        // Fast path: Include filter naming 1..=4 leaf BaseParts (e.g. NavGrid's
+        // innerFloors casting against one Terrain MeshPart millions of times).
+        // Test only those parts directly instead of scanning the grid & big set.
+        let direct_done = if filter.include {
+            if let Some(roots) = filter.list.small_slice() {
+                if let Some(c) = lua.app_data_ref::<QueryCache>() {
+                    let all_leaf_parts = roots.iter().all(|r| {
+                        c.index.contains_key(r)
+                            && d.dom.get_by_ref(*r).is_some_and(|i| {
+                                i.children().iter().all(|ch| {
+                                    !c.is_part_readonly(d, *ch)
+                                        && d.dom
+                                            .get_by_ref(*ch)
+                                            .is_some_and(|ci| ci.children().is_empty())
+                                })
+                            })
+                    });
+                    if all_leaf_parts {
+                        for r in roots {
+                            if let Some(&idx) = c.index.get(r) {
+                                if let Some(p) = c.parts.get(idx) {
+                                    test(p, d, &mut best);
+                                }
+                            }
+                        }
+                        skip_terrain = true;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !direct_done {
+            let mut refs = lua
+                .app_data_mut::<QueryCache>()
+                .map(|mut c| std::mem::take(&mut c.scratch_refs))
+                .unwrap_or_default();
+            let step = mech::QUERY_GRID_CELL * 4.0;
+            let mut t0 = 0.0f32;
+            let mut scanned_all = false;
+            let mut big_done = false;
+            let ray_lo = origin.min(origin + dir) - grow;
+            let ray_hi = origin.max(origin + dir) + grow;
+            if let Some(c) = lua.app_data_ref::<QueryCache>() {
+                while t0 < len && !scanned_all {
+                    let t1 = (t0 + step).min(len);
+                    let (a, b) = (ray.at(t0), ray.at(t1));
+                    refs.clear();
+                    let gridded = c.grid.in_box_into(a.min(b) - grow, a.max(b) + grow, &mut refs);
+                    if gridded {
+                        // Parts too big for the grid: once per ray, AABB-culled against the ray box.
+                        if !big_done {
+                            big_done = true;
+                            refs.extend(c.grid.big.iter().filter_map(|(r, (plo, phi))| {
+                                let overlap = !(plo.is_finite() && phi.is_finite())
+                                    || (plo.x <= ray_hi.x
+                                        && phi.x >= ray_lo.x
+                                        && plo.y <= ray_hi.y
+                                        && phi.y >= ray_lo.y
+                                        && plo.z <= ray_hi.z
+                                        && phi.z >= ray_lo.z);
+                                overlap.then_some((*r, u32::MAX))
+                            }));
+                        }
+                        for &(r, hint) in &refs {
+                            if let Some(p) = c.part(r, hint) {
+                                test(p, d, &mut best);
+                            }
+                        }
+                    } else {
+                        for p in c.parts.iter() {
+                            test(p, d, &mut best);
+                        }
+                        scanned_all = true;
+                    }
+                    if best.is_some_and(|(bt, ..)| bt <= t1) {
+                        break;
+                    }
+                    t0 = t1;
                 }
             }
-            _ => {
-                drop(c);
-                let parts = query_parts_cached(lua)?;
-                for p in parts.iter() {
-                    test(p, d, &mut best);
-                }
-                scanned_all = true;
+            if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+                refs.clear();
+                c.scratch_refs = refs;
             }
         }
-        if best.is_some_and(|(bt, ..)| bt <= t1) {
-            break;
-        }
-        t0 = t1;
     }
     // Terrain: rays meet its surface, sweeps its surface with the shape.
-    {
+    if !skip_terrain {
         drop(parts_scope);
         let _t = rustudio_core::bench::scope("ray_terrain");
         let terrain = match probe {
@@ -2379,6 +2597,11 @@ fn cast_swept_once(
                 }
                 return Ok(Some((r, point, n, t)));
             }
+        }
+    } else {
+        drop(parts_scope);
+        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+            c.terrain_material = None;
         }
     }
     Ok(best.map(|(t, p, shape_normal, touch)| {
@@ -2450,8 +2673,8 @@ fn candidates(lua: &Lua, filter: &Filter) -> mlua::Result<std::rc::Rc<Vec<QPart>
         let d = w.d();
         let c = lua.app_data_ref::<QueryCache>();
         let mut out = Vec::new();
-        for root in &filter.list {
-            for i in d.dom.descendants_of(*root) {
+        filter.list.for_each(|root| {
+            for i in d.dom.descendants_of(root) {
                 let r = i.referent();
                 match c.as_ref().and_then(|c| c.index.get(&r)).and_then(|k| all.get(*k)) {
                     Some(p) if p.r == r => out.push(*p),
@@ -2462,7 +2685,7 @@ fn candidates(lua: &Lua, filter: &Filter) -> mlua::Result<std::rc::Rc<Vec<QPart>
                     }
                 }
             }
-        }
+        });
         return Ok(std::rc::Rc::new(out));
     }
     query_parts(lua)
@@ -2473,22 +2696,6 @@ fn part_aabb(p: &QPart) -> (Vec3, Vec3) {
     let r = p.xf.rot;
     let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
     (p.xf.pos - ext, p.xf.pos + ext)
-}
-
-/// The query parts near a box (from the grid), or None when the box is too
-/// big for the grid to help. The cache must be current (query_parts).
-fn near_parts(lua: &Lua, lo: Vec3, hi: Vec3) -> mlua::Result<Option<Vec<QPart>>> {
-    let Some(c) = lua.app_data_ref::<QueryCache>() else {
-        return Ok(None);
-    };
-    let Some(refs) = c.grid.in_box(lo, hi) else {
-        return Ok(None);
-    };
-    Ok(Some(
-        refs.iter()
-            .filter_map(|r| c.index.get(r).and_then(|i| c.parts.get(*i)).copied())
-            .collect(),
-    ))
 }
 
 /// PathfindingService's view of the world near a box (geometry_nav.rs):
@@ -2534,14 +2741,6 @@ pub(crate) fn nav_world(lua: &Lua, lo: Vec3, hi: Vec3) -> mlua::Result<crate::ru
     Ok(crate::runtime::domains::geometry::nav::NavWorld { parts, voxels })
 }
 
-/// The query parts as last updated (no journal read).
-fn query_parts_cached(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
-    Ok(lua
-        .app_data_ref::<QueryCache>()
-        .map(|c| c.parts.clone())
-        .unwrap_or_default())
-}
-
 /// Parts whose bounds overlap an oriented box (as an AABB) or a sphere.
 fn overlap(
     lua: &Lua,
@@ -2579,16 +2778,73 @@ fn overlap_once(
     filter: &Filter,
     max: usize,
 ) -> mlua::Result<Vec<Ref>> {
+    if filter.include && filter.list.is_empty() {
+        return Ok(Vec::new());
+    }
     query_parts(lua)?;
-    let parts = match near_parts(lua, lo, hi)? {
-        Some(list) => std::rc::Rc::new(list),
-        None => candidates(lua, filter)?,
-    };
     let w = world(lua)?;
     let d = w.d();
     let mut out = Vec::new();
+    let mut gridded = false;
+    if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+        let mut refs = std::mem::take(&mut c.scratch_refs);
+        refs.clear();
+        if c.grid.in_box_into(lo, hi, &mut refs) {
+            gridded = true;
+            for (r, (plo, phi)) in &c.grid.big {
+                if !(plo.is_finite() && phi.is_finite())
+                    || (plo.x <= hi.x
+                        && phi.x >= lo.x
+                        && plo.y <= hi.y
+                        && phi.y >= lo.y
+                        && plo.z <= hi.z
+                        && phi.z >= lo.z)
+                {
+                    refs.push((*r, u32::MAX));
+                }
+            }
+            let stamp = c.next_seen_stamp();
+            for &(r, hint) in &refs {
+                let idx = match c.parts.get(hint as usize) {
+                    Some(p) if p.r == r => hint as usize,
+                    _ => match c.index.get(&r) {
+                        Some(&i) => i,
+                        None => continue,
+                    },
+                };
+                if c.seen_at[idx] == stamp {
+                    continue;
+                }
+                c.seen_at[idx] = stamp;
+                let p = &c.parts[idx];
+                if (!p.query && !p.collide) || (filter.respect_collide && !p.collide) {
+                    continue;
+                }
+                let (plo, phi) = part_aabb(p);
+                let hit = match sphere {
+                    Some((center, radius)) => (center.clamp(plo, phi) - center).length() <= radius,
+                    None => plo.cmple(hi).all() && phi.cmpge(lo).all(),
+                };
+                if hit && filter.passes(d, p.r) {
+                    out.push(p.r);
+                    if out.len() >= max {
+                        break;
+                    }
+                }
+            }
+        }
+        refs.clear();
+        c.scratch_refs = refs;
+    }
+    if gridded {
+        return Ok(out);
+    }
+    drop(w);
+    let parts = candidates(lua, filter)?;
+    let w = world(lua)?;
+    let d = w.d();
     for p in parts.iter() {
-        if !p.query && !p.collide {
+        if (!p.query && !p.collide) || (filter.respect_collide && !p.collide) {
             continue;
         }
         let (plo, phi) = part_aabb(p);
@@ -3181,7 +3437,7 @@ fn terrain_tri_index(lua: &Lua, key: [i32; 3], tris: &[([Vec3; 3], [u8; 3])]) ->
 /// still catch it, as Roblox's Mouse does), passing `skip` (the player's own
 /// character and held tool).
 pub fn mouse_part_hit(lua: &Lua, origin: Vec3, dir: Vec3, len: f32, skip: rustc_hash::FxHashSet<Ref>) -> Option<(Ref, f32)> {
-    let filter = Filter { list: skip, ..Filter::none() };
+    let filter = Filter { list: FilterRefs::Large(skip), ..Filter::none() };
     cast(lua, origin, dir.normalize_or_zero() * len, &filter).ok().flatten().map(|(r, _, _, t)| (r, t))
 }
 
@@ -6398,7 +6654,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         };
         return Ok(Some(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::new(t[0], t[1])))?)));
     }
-    if key == "LocalTransparencyModifier" && doc::is_a(class, "BasePart") {
+    if key == "LocalTransparencyModifier"
+        && (doc::is_a(class, "BasePart")
+            || matches!(class, "Fire" | "Smoke" | "Sparkles" | "ParticleEmitter" | "Beam" | "Trail"))
+    {
         // Client-only (never saved): 0 until a script sets it.
         let v = rustudio_render::scene::f32_of(
             world(lua)?
@@ -7256,7 +7515,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let dir = ud_field::<LVector3>(&ray, "Direction")
                 .map(|v| v.0)
                 .unwrap_or(Vec3::ZERO);
-            let list: rustc_hash::FxHashSet<Ref> = refs_in(&arg(args, 2)).into_iter().collect();
+            let list = FilterRefs::from_iter_refs(refs_in(&arg(args, 2)));
             // FindPartOnRay(ray, ignore, terrainCellsAreCubes, ignoreWater),
             // ...WithIgnoreList(ray, list, terrainCellsAreCubes, ignoreWater),
             // ...WithWhitelist(ray, list, ignoreWater).
@@ -7265,7 +7524,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 list,
                 include: name == "FindPartOnRayWithWhitelist",
                 respect_collide: false,
-                skip_groups: HashSet::new(),
+                skip_groups: None,
                 ignore_water: matches!(arg(args, water_arg), Value::Boolean(true)),
             };
             match cast(lua, origin, dir, &filter)? {
@@ -7307,12 +7566,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         | "FindPartsInRegion3WithWhiteList" => {
             let (lo, hi) = region_box(&arg(args, 1))
                 .ok_or_else(|| rt_err(format!("{name}: Region3 expected")))?;
-            let listed: rustc_hash::FxHashSet<Ref> = refs_in(&arg(args, 2)).into_iter().collect();
+            let listed = FilterRefs::from_iter_refs(refs_in(&arg(args, 2)));
             let filter = Filter {
                 list: listed,
                 include: name.ends_with("WhiteList"),
                 respect_collide: false,
-                skip_groups: HashSet::new(),
+                skip_groups: None,
                 ignore_water: false,
             };
             let max = num(&arg(args, 3)).map(|n| n as usize).unwrap_or(20);
@@ -7359,12 +7618,35 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .ok_or_else(|| rt_err("GetPartsInPart: BasePart expected"))?;
             let xf = part_xform(lua, p)?;
             let size = part_size(lua, p)?;
-            let (probe_kind, is_workspace) = {
+            let (probe_kind, probe_cvx, is_workspace) = {
                 let w = world(lua)?;
                 let d = w.d();
                 let class = d.class_of(p).filter(|c| doc::is_a(c, "BasePart"))
                     .ok_or_else(|| rt_err("GetPartsInPart: BasePart expected"))?;
-                (rustudio_physics::query_shapes::kind_of(d, p, &class), d.workspace() == Some(this))
+                let probe_cvx = if class == "MeshPart" || doc::is_a(&class, "PartOperation") {
+                    let fidelity = rustudio_physics::physics_mesh::fidelity(d, p);
+                    if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) {
+                        rustudio_physics::physics_mesh::of_part_id(d, p).and_then(|(geo, id)| {
+                            match geo {
+                                rustudio_physics::physics_mesh::Geometry::Pieces(pieces) if id != 0 => {
+                                    let initial = rustudio_render::scene::vec3_of(d.prop(p, "InitialSize"))
+                                        .or_else(|| rustudio_render::scene::vec3_of(d.prop(p, "MeshSize")))
+                                        .filter(|v| v.max_element() > 0.0)
+                                        .unwrap_or(size);
+                                    let scale = rustudio_physics::physics_mesh::scale(initial, size);
+                                    let hulls = rustudio_physics::physics_mesh::overlap_hull_shapes(id, scale)?;
+                                    Some((scale, pieces, hulls))
+                                }
+                                _ => None,
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (rustudio_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this))
             };
             let (lo, hi) = part_aabb(&QPart {
                 r: p,
@@ -7414,6 +7696,33 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         || (filter.respect_collide && !q.collide)
                     {
                         return false;
+                    }
+                    if let Some((p_scale, p_pieces, p_hulls)) = &probe_cvx {
+                        if q.cvx != 0 {
+                            let scale = rustudio_physics::physics_mesh::scale(q.initial, q.size);
+                            if let (Some(q_pieces), Some(q_hulls)) = (
+                                rustudio_physics::physics_mesh::pieces(q.cvx),
+                                rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
+                            ) {
+                                return rustudio_physics::query_shapes::pieces_pieces(
+                                    &xf, *p_scale, p_pieces, p_hulls, &q.xf, scale, &q_pieces, &q_hulls,
+                                );
+                            }
+                        }
+                        return rustudio_physics::query_shapes::part_pieces(
+                            &q.xf, q.size, q.shape, &xf, *p_scale, p_pieces, p_hulls,
+                        );
+                    }
+                    if q.cvx != 0 {
+                        let scale = rustudio_physics::physics_mesh::scale(q.initial, q.size);
+                        if let (Some(q_pieces), Some(q_hulls)) = (
+                            rustudio_physics::physics_mesh::pieces(q.cvx),
+                            rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
+                        ) {
+                            return rustudio_physics::query_shapes::part_pieces(
+                                &xf, size, probe_kind, &q.xf, scale, &q_pieces, &q_hulls,
+                            );
+                        }
                     }
                     if q.mesh {
                         let id = if d.class_of(q.r).is_some_and(|c| doc::is_a(&c, "PartOperation")) {
@@ -7667,6 +7976,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if w.side == Side::Client && w.has_peer {
                 w.outbox.push(RemoteMsg {
                     inst: this,
+                    target: None,
                     kind: RemoteKind::ToolEvent(ev),
                     args: Vec::new(),
                 });
@@ -7914,9 +8224,26 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let compute_cfg = true;
                 compute_cfg
                     .then(|| {
-                        parsed_mesh
-                            .as_ref()
-                            .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, coll_fid))
+                        // Reuse collision.rs's background-decomposed & disk-cached unit
+                        // hulls when ready so CreateMeshPartAsync never re-runs V-HACD
+                        // synchronously on the Lua thread.
+                        let cached_hulls = if editable_src.is_none() {
+                            match rustudio_physics::collision::hulls(&content, coll_fid) {
+                                rustudio_physics::collision::Lookup::Ready(h) => Some(h),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(h) = cached_hulls {
+                            Some(rustudio_physics::physics_mesh::build_physical_config_from_hulls(
+                                &h, size, coll_fid,
+                            ))
+                        } else {
+                            parsed_mesh
+                                .as_ref()
+                                .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, coll_fid))
+                        }
                     })
                     .flatten()
             };
@@ -10425,8 +10752,13 @@ end
         rt.enter(World::new(d, RunMode::Edit));
         rt.bind_globals().unwrap();
         rt.run_script(s);
-        for _ in 0..10 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
             rt.step(1.0 / 60.0);
+            if rt.lua.app_data_ref::<World>().is_some_and(|w| w.output.iter().any(|(_, t)| t.contains("OK"))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let w = rt.leave();
         assert!(w.output.iter().any(|(_, t)| t.contains("OK")), "output: {:?}", w.output);
@@ -10488,6 +10820,78 @@ end
                 Some(Variant::Vector3(_))
             ));
         }
+    }
+
+    /// `GetPartsInPart` tests a MeshPart's stored `PhysicalConfigData` convex
+    /// pieces rather than falling through to its bounding box: a probe inside
+    /// a concave L-prism's empty notch must NOT overlap it, while a probe
+    /// inside its solid arm must.
+    #[test]
+    fn get_parts_in_part_uses_physical_config_data_pieces() {
+        let mesh_id = "rbxtemp://test-getpartsinpart-lprism";
+        rustudio_core::assets::register_generated(
+            mesh_id,
+            rustudio_physics::collision::l_prism_obj().into_bytes(),
+        );
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let src = format!(
+            r#"
+            local AS = game:GetService("AssetService")
+            local mp = AS:CreateMeshPartAsync(Content.fromUri("{mesh_id}"), {{
+                CollisionFidelity = Enum.CollisionFidelity.PreciseConvexDecomposition,
+            }})
+            mp.Name = "LPrism"
+            mp.Anchored = true
+            mp.Size = Vector3.new(20, 20, 10)
+            mp.CFrame = CFrame.new(0, 50, 0)
+            mp.Parent = workspace
+
+            local ov = OverlapParams.new()
+            ov.FilterType = Enum.RaycastFilterType.Include
+            ov.FilterDescendantsInstances = {{ mp }}
+
+            local probe = Instance.new("Part")
+            probe.Anchored = true
+            probe.CanCollide = false
+            probe.Size = Vector3.new(2, 2, 2)
+
+            -- Inside the empty upper-right notch (+5, +5, 0) of the 20x20x10 L-prism:
+            -- inside the AABB, outside every convex hull piece.
+            probe.CFrame = CFrame.new(5, 55, 0)
+            local notchHits = #workspace:GetPartsInPart(probe, ov)
+
+            -- Inside the solid lower-left arm (-5, -5, 0): must overlap.
+            probe.CFrame = CFrame.new(-5, 45, 0)
+            local solidHits = #workspace:GetPartsInPart(probe, ov)
+
+            print("OVERLAP", notchHits, solidHits)
+            "#
+        );
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("T")
+                .with_property("Source", src),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            rt.step(1.0 / 60.0);
+            if rt.lua.app_data_ref::<World>().is_some_and(|w| w.output.iter().any(|(_, t)| t.contains("OVERLAP"))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let w = rt.leave();
+        assert!(
+            w.output.iter().any(|(_, t)| t.contains("OVERLAP 0 1")),
+            "expected notch=0 solid=1, got output: {:?}",
+            w.output
+        );
     }
 
     /// Roblox's Backpack CoreScript equips with `tool.Parent = Character`:

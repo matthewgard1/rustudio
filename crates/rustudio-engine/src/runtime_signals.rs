@@ -53,7 +53,12 @@ const ANCESTRY_EVENTS: &[&str] = &[
 
 impl SignalMode {
     /// Workspace.SignalBehavior of a loaded place (Default = Immediate).
+    /// AuthorityMode Server plays Deferred whatever the file says
+    /// (rustudio_core::authority).
     pub fn of(doc: &Document) -> Self {
+        if rustudio_core::authority::mode(doc) == rustudio_core::authority::Mode::Server {
+            return SignalMode::Deferred;
+        }
         let dom = &doc.dom;
         let Some(ws) = doc.find_child(dom.root_ref(), "Workspace") else {
             return SignalMode::Immediate;
@@ -254,13 +259,13 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     let key = (r, name.to_string());
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let funcs: Vec<(Function, u8)> = s
+        let funcs: Vec<(Function, u8, Option<Ref>)> = s
             .conns
             .get(&key)
             .map(|v| {
                 v.iter()
                     .filter(|c| c.id <= seq && ((c.ident >= super::security::CORE) == core_only))
-                    .map(|c| (c.func.clone(), c.ident))
+                    .map(|c| (c.func.clone(), c.ident, c.owner))
                     .collect()
             })
             .unwrap_or_default();
@@ -285,9 +290,11 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     if removed {
         super::prune_listener(lua, key.0);
     }
-    for (f, ident) in funcs {
-        let th = domains::assets_cloud::scene::create_thread(lua, f.clone())
-            .inspect(|th| super::security::set(th, ident));
+    for (f, ident, owner) in funcs {
+        let th = domains::assets_cloud::scene::create_thread(lua, f.clone()).inspect(|th| {
+            super::security::set(th, ident);
+            super::security::set_script(lua, th, owner);
+        });
         match th {
             Ok(th) => resume(lua, &th, args.to_vec()),
             Err(e) => report(lua, &e),
@@ -302,16 +309,16 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
 fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let mut funcs: Vec<(Function, u8)> = s
+        let mut funcs: Vec<(Function, u8, Option<Ref>)> = s
             .conns
             .get(key)
-            .map(|v| v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident)).collect())
+            .map(|v| v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner)).collect())
             .unwrap_or_default();
         let mut removed = s.remove_connections(key, false, |c| c.once && c.id <= seq);
         if key.1 == "AncestryChanged" {
             if let Some((cutoff, v)) = s.destroyed_ancestry.get(&key.0) {
                 if seq <= *cutoff {
-                    funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident)));
+                    funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.owner)));
                     s.remove_connections(key, true, |c| c.once && c.id <= seq);
                 }
             }
@@ -338,10 +345,12 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     if world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
         funcs.reverse();
     }
-    for (f, ident) in funcs {
-        // A handler runs at its connector's identity, not the firer's, on a
-        // spare thread when there is one (scene::handler_thread).
-        let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident);
+    for (f, ident, owner) in funcs {
+        // A handler runs at its connector's identity and script owner, not the firer's,
+        // on a spare thread when there is one (scene::handler_thread).
+        let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).inspect(|(th, _)| {
+            super::security::set_script(lua, th, owner);
+        });
         match th {
             Ok((th, reusable)) => {
                 if rustudio_core::bench::lua_prof_on() {

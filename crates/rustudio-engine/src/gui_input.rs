@@ -138,6 +138,34 @@ struct Root {
     core: bool,
 }
 
+/// Wraps epaint's `Tessellator` so non-text shapes can feather at `ppp_shapes`
+/// (e.g. a scaled Device Simulator screen) while `Shape::Text` always tessellates
+/// at the galley's own layout `pixels_per_point` (avoiding dpi-mismatch warnings
+/// and keeping glyph pixel snapping exact).
+struct GuiTessellator {
+    shapes: Tessellator,
+    text: Option<Tessellator>,
+}
+
+impl GuiTessellator {
+    fn new(ppp_shapes: f32, ppp_text: f32, atlas: [usize; 2]) -> Self {
+        let shapes = Tessellator::new(ppp_shapes, TessellationOptions::default(), atlas, Vec::new());
+        let text = (ppp_shapes != ppp_text)
+            .then(|| Tessellator::new(ppp_text, TessellationOptions::default(), atlas, Vec::new()));
+        Self { shapes, text }
+    }
+
+    fn tessellate_shape(&mut self, shape: Shape, out: &mut Mesh) {
+        if matches!(shape, Shape::Text(_)) {
+            if let Some(text) = &mut self.text {
+                text.tessellate_shape(shape, out);
+                return;
+            }
+        }
+        self.shapes.tessellate_shape(shape, out);
+    }
+}
+
 impl Gui {
     /// Drops TextBox keyboard focus without firing FocusLost (the session
     /// it belonged to has ended: Play stopping with the chat bar focused
@@ -148,10 +176,184 @@ impl Gui {
         self.tb_sel = -1;
         self.tb_selecting = None;
         self.tb_held_key = None;
+        self.clear_ime_focus();
         let mut sh = super::share();
         sh.focus = None;
         sh.focus_req.clear();
         sh.focus_events.clear();
+    }
+
+    fn hit_screen_rect(&self, h: &Hit) -> Rect {
+        let mut r = Rect::from_points(&h.quad);
+        if let Some(c) = h.clip {
+            r = r.intersect(Rect::from_points(&c));
+        }
+        if !r.is_positive() {
+            return Rect::NOTHING;
+        }
+        if let Some(m) = self.pointer_map {
+            let inv = m.inverse();
+            r = Rect::from_min_max(inv * r.min, inv * r.max);
+        }
+        r
+    }
+
+    fn ime_rect_for(&self, ctx: &egui::Context, r: Ref) -> Rect {
+        if let Some(h) = self.hits.iter().rev().find(|h| h.r == r) {
+            let sr = self.hit_screen_rect(h);
+            if sr.is_positive() {
+                return sr;
+            }
+        }
+        let cr = ctx.content_rect();
+        if cr.is_positive() {
+            cr
+        } else {
+            Rect::from_min_size(Pos2::ZERO, egui::Vec2::splat(1.0))
+        }
+    }
+
+    /// Publishes `PlatformOutput::ime` and `mutable_text_under_cursor` while a
+    /// Roblox `TextBox` or Edit-mode inline text edit is focused so `eframe`
+    /// (Web) focuses its hidden `text_agent` `<input>` for mobile/iOS/Android
+    /// virtual keyboards and `egui-winit` enables OS/iOS IME input.
+    fn emit_ime_output(&mut self, ctx: &egui::Context, r: Ref) {
+        let rect = self.ime_rect_for(ctx, r);
+        let changed = self.tb_ime_last_focus != Some(r);
+        if changed {
+            self.tb_ime_last_focus = Some(r);
+            self.tb_focus_at = ui_time(ctx);
+            #[cfg(target_os = "ios")]
+            rustudio_core::ios_ffi::show_keyboard();
+        }
+        ctx.output_mut(|o| {
+            o.mutable_text_under_cursor = true;
+            if o.ime.is_none() {
+                o.ime = Some(egui::output::IMEOutput {
+                    rect,
+                    cursor_rect: rect,
+                    should_interrupt_composition: changed,
+                    purpose: egui::IMEPurpose::Normal,
+                });
+            }
+        });
+    }
+
+    fn clear_ime_focus(&mut self) {
+        if self.tb_ime_last_focus.take().is_some() {
+            #[cfg(target_os = "ios")]
+            rustudio_core::ios_ffi::hide_keyboard();
+        }
+    }
+
+    /// Cleanly releases keyboard focus on the active `TextBox` (e.g. when the
+    /// user dismisses the mobile OS soft keyboard with iOS "Done"), firing
+    /// `FocusLost(false, nil)` and `UserInputService.TextBoxFocusReleased`.
+    pub fn blur_focus(&mut self, ctx: &egui::Context) {
+        let Some(f) = self.focus.take() else {
+            self.clear_ime_focus();
+            return;
+        };
+        self.tb_cursor = -1;
+        self.tb_sel = -1;
+        self.tb_selecting = None;
+        self.tb_held_key = None;
+        self.clear_ime_focus();
+        let mut sh = super::share();
+        sh.focus_events.push((f, false, false, None));
+        sh.focus = None;
+        sh.tb_cursor.insert(f, -1);
+        sh.tb_sel.insert(f, -1);
+        ctx.request_repaint();
+    }
+
+    /// Seconds elapsed since the currently focused `TextBox` or inline text edit
+    /// gained focus (used to ignore stale browser blur events on opening frames).
+    pub fn focus_age_secs(&self, ctx: &egui::Context) -> f64 {
+        (ui_time(ctx) - self.tb_focus_at).max(0.0)
+    }
+
+    /// Returns `(single_tap, double_tap)` canvas-CSS-pixel rectangles `[x0, y0, x1, y1]`
+    /// for unobscured text-editable GUI objects so mobile web browsers (especially iOS
+    /// Safari) can synchronously focus eframe's hidden `text_agent` inside `touchend`
+    /// even on fast taps or release-triggered Edit-mode clicks.
+    pub fn web_text_hit_rects(
+        &self,
+        doc: &Document,
+        ctx: &egui::Context,
+        vp_layer: Option<egui::LayerId>,
+        playing: bool,
+        inline_target: Option<Ref>,
+    ) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        if ctx.memory(|m| m.top_modal_layer()).is_some() {
+            return (Vec::new(), Vec::new());
+        }
+        let zoom = ctx.zoom_factor().max(1e-3);
+        let is_vp_layer = |pos: Pos2| -> bool {
+            match vp_layer {
+                None => true,
+                Some(vp) => match ctx.layer_id_at(pos) {
+                    None => true,
+                    Some(l) => l == vp || l.order == egui::Order::Background,
+                },
+            }
+        };
+        let mut single = Vec::new();
+        let mut double = Vec::new();
+        for (idx, h) in self.hits.iter().enumerate() {
+            let is_inline = inline_target == Some(h.r);
+            let is_editable_tb = h.textbox && (!playing || boolp(doc, h.r, "TextEditable", true));
+            let is_edit_label = !playing
+                && !is_editable_tb
+                && !is_inline
+                && doc
+                    .class_of(h.r)
+                    .is_some_and(|c| matches!(c.as_str(), "TextLabel" | "TextButton"));
+            if !is_editable_tb && !is_inline && !is_edit_label {
+                continue;
+            }
+            let mut rect = self.hit_screen_rect(h);
+            if !rect.is_positive() {
+                continue;
+            }
+            // In Play mode, trim any right-edge overlap from a later GuiButton
+            // drawn over the TextBox pill (e.g. ExperienceChat's SendButton) so
+            // tapping the button does not trigger synchronous keyboard focus.
+            if playing && is_editable_tb {
+                for above in &self.hits[idx + 1..] {
+                    if !above.button {
+                        continue;
+                    }
+                    let br = self.hit_screen_rect(above);
+                    if !br.is_positive() || !rect.intersects(br) {
+                        continue;
+                    }
+                    if br.min.x > rect.min.x + 8.0 && br.max.x >= rect.max.x - 4.0 {
+                        rect.max.x = rect.max.x.min(br.min.x);
+                    } else if br.max.x < rect.max.x - 8.0 && br.min.x <= rect.min.x + 4.0 {
+                        rect.min.x = rect.min.x.max(br.max.x);
+                    }
+                }
+                if !rect.is_positive() {
+                    continue;
+                }
+            }
+            if !is_vp_layer(rect.center()) {
+                continue;
+            }
+            let css = [
+                rect.min.x * zoom,
+                rect.min.y * zoom,
+                rect.max.x * zoom,
+                rect.max.y * zoom,
+            ];
+            if is_editable_tb || is_inline {
+                single.push(css);
+            } else {
+                double.push(css);
+            }
+        }
+        (single, double)
     }
 
     /// Keeps the list of SurfaceGuis / BillboardGuis under Workspace from the
@@ -395,7 +597,12 @@ impl Gui {
             match marks {
                 doc::Marks::Some(marks) if d.id == self.roots_doc => {
                     for mark in marks {
-                        if let doc::Mark::Prop(r, _) = mark {
+                        if let doc::Mark::Prop(r, key) = mark {
+                            // SurfaceGui/BillboardGui never own CFrame or Transform.
+                            let k = key.as_str();
+                            if k == "Transform" || k == "CFrame" {
+                                continue;
+                            }
                             self.surface_specs.remove(r);
                             self.root_props.remove(r);
                         }
@@ -412,6 +619,9 @@ impl Gui {
             match marks {
                 doc::Marks::Some(marks) if d.id == self.roots_doc => {
                     for mark in marks {
+                        if self.billboard_model_centers.is_empty() {
+                            break;
+                        }
                         match *mark {
                             doc::Mark::Tree(_) => {
                                 self.billboard_model_centers.clear();
@@ -446,6 +656,7 @@ impl Gui {
         let why_on = debug_env(DebugEnv::Why);
         for m in marks {
             let r = match *m {
+                doc::Mark::Prop(_, key) if key.as_str() == "Transform" => continue,
                 doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => r,
             };
             self.invalidate_billboard_archive(r);
@@ -641,7 +852,7 @@ impl Gui {
         ppp_out: f32,
         atlas: &mut [usize; 2],
         atlas_gen: &mut u64,
-        tess: &mut Tessellator,
+        tess: &mut GuiTessellator,
         out: &mut [Shape],
         world_parts: &mut [WorldPart],
         surface_jobs: &mut [SurfaceJob],
@@ -707,10 +918,10 @@ impl Gui {
         }
         *atlas = cur_atlas;
         *atlas_gen = cur_gen;
-        *tess = Tessellator::new(ppp_out, TessellationOptions::default(), cur_atlas, Vec::new());
+        *tess = GuiTessellator::new(ppp_out, ctx.pixels_per_point(), cur_atlas);
     }
 
-    fn clear_billboard_canvases(&mut self) {
+    pub(crate) fn clear_billboard_canvases(&mut self) {
         self.billboard_canvases.clear();
         self.billboard_archive_owner.clear();
     }
@@ -861,9 +1072,10 @@ impl Gui {
             ppp,
         };
         let was = std::mem::replace(&mut self.cache_with, now);
-        // Skip speculative font-atlas prewarming on mobile wasm32: pre-allocating
+        // Skip speculative font-atlas prewarming on mobile (wasm32/iOS): pre-allocating
         // doubled atlas + mip textures burns 16-32 MB of GPU memory up front.
-        let skip_prewarm = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        let skip_prewarm = cfg!(any(target_arch = "wasm32", target_os = "ios"))
+            && rustudio_core::rustudio_settings::mobile_ui();
         if let Some(rs) = render_state.filter(|_| !skip_prewarm) {
             // Large first-use clears can hold wgpu's submission lock while
             // the driver allocates backing pages, even on the prewarm worker.
@@ -1349,12 +1561,7 @@ impl Gui {
         let (mut atlas, mut atlas_gen) = ctx.fonts(|f| (f.font_image_size(), f.font_atlas_generation()));
         // The renderer's reverse-Z projection: the depth the world GUI pass tests.
         let view_proj_rz = inp.cam.view_proj_reverse_z(rect);
-        let mut tess = Tessellator::new(
-            ppp_out,
-            TessellationOptions::default(),
-            atlas,
-            Vec::new(),
-        );
+        let mut tess = GuiTessellator::new(ppp_out, ctx.pixels_per_point(), atlas);
         let mut out: Vec<Shape> = Vec::new();
         // World GUI triangles in root order: each world root's own batches,
         // or a SurfaceGui reprojection job run after the loop (on several
@@ -1373,7 +1580,14 @@ impl Gui {
         let mut drawn_roots: Vec<Ref> = Vec::with_capacity(roots.len());
         // (RUSTUDIO_GUI_CACHE_WHY: say why each GUI was walked)
         let why_on = debug_env(DebugEnv::Why);
+        // Insertion index in `out` where ScreenGuis (layer >= 2) begin, so
+        // AlwaysOnTop Humanoid overhead nameplates render over 3D geometry and
+        // underneath ScreenGuis (HUD, menus, chat).
+        let mut screen_out_start: Option<usize> = None;
         for root in roots {
+            if root.layer >= 2 && screen_out_start.is_none() {
+                screen_out_start = Some(out.len());
+            }
             let _core_scope = root.core.then(|| rustudio_core::bench::scope("gui_core_root"));
             let g = root.gui;
             let read_props = || {
@@ -1714,7 +1928,7 @@ impl Gui {
                         self.walk_reads.truncate(saved.1);
                         self.walk_kids.truncate(saved.2);
                         self.walk_vfs.truncate(saved.3);
-                        let tess_of = |tess: &mut Tessellator, it: &walk::Item| {
+                        let tess_of = |tess: &mut GuiTessellator, it: &walk::Item| {
                             let mut m = Mesh::default();
                             tess.tessellate_shape(it.shape.clone(), &mut m);
                             (m.vertices.iter().map(|v| (v.pos, v.uv, v.color)).collect::<Vec<_>>(), m.indices, m.texture_id)
@@ -2027,18 +2241,18 @@ impl Gui {
                 );
             }
         }
-        // Native Humanoid overhead nameplates and health bars (depth-tested
-        // 3D billboards anchored 1.5 studs above each character's Head).
+        // Native Humanoid overhead nameplates and health bars anchored above
+        // each character's Head: rendered in the 2D overlay layer over 3D parts
+        // and hats (never Z-buffer clipped by accessories/geometry) and underneath
+        // ScreenGuis (HUD, menus, chat).
         if inp.roots == Roots::View && !self.humanoid_roots.is_empty() {
             let humanoids_start = world_parts.len();
-            self.append_humanoid_billboards(
+            let overlay_shapes = self.append_humanoid_billboards(
                 ctx,
                 &mut inp,
                 rect,
                 ppp_out,
                 &view_proj,
-                &view_proj_rz,
-                &mut world_parts,
             );
             // If humanoid nameplate glyph rasterization grew the font atlas,
             // rescale earlier roots from this frame (humanoid billboards were
@@ -2053,6 +2267,10 @@ impl Gui {
                 &mut world_parts[..humanoids_start],
                 &mut surface_jobs,
             );
+            if !overlay_shapes.is_empty() {
+                let at = screen_out_start.unwrap_or(out.len());
+                out.splice(at..at, overlay_shapes);
+            }
         }
         // The world SurfaceGuis' kept meshes (the GPU places them), then
         // every world root's in order.
@@ -2111,6 +2329,13 @@ impl Gui {
         let deferred = self.text_fit.take_deferred();
         if deferred > 0 {
             rustudio_core::bench::add("gui_text_deferred", 0.0, deferred);
+            ctx.request_repaint();
+        }
+        // `draw_world_gui` runs before `egui::Context::end_pass` uploads this
+        // frame's font atlas delta; request one follow-up repaint whenever
+        // world GUIs are visible and new glyphs or atlas rows are pending so
+        // idle Editor frames never stay stuck on stale/blank 3D text.
+        if !self.world_batches.is_empty() && ctx.fonts(|f| f.font_atlas_has_dirty()) {
             ctx.request_repaint();
         }
         rustudio_core::bench::add("gui_cached", 0.0, cached_roots);
@@ -2332,6 +2557,7 @@ impl Gui {
                         self.tb_sel = -1;
                         self.tb_selecting = None;
                         self.tb_held_key = None;
+                        self.clear_ime_focus();
                     }
                     for h in visible_under {
                         self.events
@@ -2353,8 +2579,14 @@ impl Gui {
                                 let now_s = ui_time(ctx);
                                 let click_pos = self.textbox_pos_from_screen(t.r, p);
                                 self.tb_blink = now_s;
+                                ctx.memory_mut(|m| {
+                                    if let Some(fid) = m.focused() {
+                                        m.surrender_focus(fid);
+                                    }
+                                });
                                 if self.focus != Some(t.r) {
                                     self.focus = Some(t.r);
+                                    self.tb_focus_at = now_s;
                                     let pos = click_pos.unwrap_or(1);
                                     self.tb_cursor = pos as i32;
                                     self.tb_sel = -1;
@@ -2732,6 +2964,7 @@ impl Gui {
                     self.tb_sel = -1;
                     self.tb_selecting = None;
                     self.tb_held_key = None;
+                    self.clear_ime_focus();
                 }
                 let began_at = self.events.len();
                 for h in &under {
@@ -2783,8 +3016,14 @@ impl Gui {
                         });
                         self.tb_last_click = if is_dbl { None } else { Some((t.r, now_s, p)) };
                         self.tb_blink = now_s;
+                        ctx.memory_mut(|m| {
+                            if let Some(fid) = m.focused() {
+                                m.surrender_focus(fid);
+                            }
+                        });
                         if self.focus != Some(t.r) {
                             self.focus = Some(t.r);
+                            self.tb_focus_at = now_s;
                             let pos = click_pos.unwrap_or(1);
                             self.tb_cursor = pos as i32;
                             self.tb_sel = -1;
@@ -3008,8 +3247,9 @@ impl Gui {
                 std::mem::take(&mut sh.tb_script_sel),
             )
         };
+        let hide_core_gui = self.hide_core_gui;
         let in_hidden_core = |r: Ref| {
-            self.hide_core_gui
+            hide_core_gui
                 && doc
                     .find_child(doc.dom.root_ref(), "CoreGui")
                     .is_some_and(|c| doc.is_ancestor(c, r))
@@ -3021,7 +3261,13 @@ impl Gui {
             if req.is_some() && req != self.focus {
                 self.swallow = self.last_key_char.take().filter(|(_, at)| now - *at < WINDOW);
                 self.tb_blink = now_s;
+                self.tb_focus_at = now_s;
                 self.tb_held_key = None;
+                ctx.memory_mut(|m| {
+                    if let Some(fid) = m.focused() {
+                        m.surrender_focus(fid);
+                    }
+                });
                 if let Some(r) = req {
                     let sh = super::share();
                     let text_len = text_prop(doc, r, "Text").len() as i32;
@@ -3033,6 +3279,7 @@ impl Gui {
                 self.tb_sel = -1;
                 self.tb_selecting = None;
                 self.tb_held_key = None;
+                self.clear_ime_focus();
             }
             self.focus = req;
         }
@@ -3050,13 +3297,17 @@ impl Gui {
         if self.swallow.as_ref().is_some_and(|(_, at)| now - *at >= WINDOW) {
             self.swallow = None;
         }
-        let Some(f) = self.focus else { return false };
+        let Some(f) = self.focus else {
+            self.clear_ime_focus();
+            return false;
+        };
         if !doc.exists(f) || in_hidden_core(f) {
             self.focus = None;
             self.tb_cursor = -1;
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_ime_focus();
             let mut sh = super::share();
             sh.focus = None;
             sh.tb_cursor.insert(f, -1);
@@ -3134,7 +3385,7 @@ impl Gui {
                 egui::Event::Copy => actions.push(textbox::EditAction::Copy),
                 egui::Event::Cut => actions.push(textbox::EditAction::Cut),
                 egui::Event::Paste(s) => actions.push(textbox::EditAction::Paste(s.clone())),
-                egui::Event::Text(t) => {
+                egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
                     let mut s = t.as_str();
                     if let Some((c, _)) = self.swallow.as_ref() {
                         if let Some(rest) = s.strip_prefix(c.as_str()) {
@@ -3151,6 +3402,17 @@ impl Gui {
                         .collect();
                     if !clean.is_empty() {
                         actions.push(textbox::EditAction::InsertText(clean));
+                    }
+                }
+                egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                    before_chars,
+                    after_chars,
+                }) => {
+                    for _ in 0..(*before_chars).min(4096) {
+                        actions.push(textbox::EditAction::Backspace { word: false });
+                    }
+                    for _ in 0..(*after_chars).min(4096) {
+                        actions.push(textbox::EditAction::Delete { word: false });
                     }
                 }
                 egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => {
@@ -3226,6 +3488,11 @@ impl Gui {
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_ime_focus();
+        } else if editable {
+            self.emit_ime_output(ctx, f);
+        } else {
+            self.clear_ime_focus();
         }
         true
     }
@@ -3449,8 +3716,14 @@ impl Gui {
     ) {
         let text = text_prop(doc, r, "Text");
         let now_s = ui_time(ctx);
+        ctx.memory_mut(|m| {
+            if let Some(fid) = m.focused() {
+                m.surrender_focus(fid);
+            }
+        });
         self.focus = Some(r);
         self.tb_blink = now_s;
+        self.tb_focus_at = now_s;
         self.tb_held_key = None;
         if select_all {
             self.tb_cursor = (text.len() + 1) as i32;
@@ -3470,6 +3743,8 @@ impl Gui {
         sh.focus = Some(r);
         sh.tb_cursor.insert(r, self.tb_cursor);
         sh.tb_sel.insert(r, self.tb_sel);
+        drop(sh);
+        self.emit_ime_output(ctx, r);
         ctx.request_repaint();
     }
 
@@ -3481,6 +3756,7 @@ impl Gui {
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_ime_focus();
         }
         let mut sh = super::share();
         if sh.focus == Some(r) {
@@ -3623,13 +3899,24 @@ impl Gui {
                 egui::Event::Copy => actions.push(textbox::EditAction::Copy),
                 egui::Event::Cut => actions.push(textbox::EditAction::Cut),
                 egui::Event::Paste(s) => actions.push(textbox::EditAction::Paste(s.clone())),
-                egui::Event::Text(t) => {
+                egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
                     let clean: String = t
                         .chars()
                         .filter(|c| !c.is_control() || *c == '\t' || (*c == '\n' && multi_line))
                         .collect();
                     if !clean.is_empty() {
                         actions.push(textbox::EditAction::InsertText(clean));
+                    }
+                }
+                egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                    before_chars,
+                    after_chars,
+                }) => {
+                    for _ in 0..(*before_chars).min(4096) {
+                        actions.push(textbox::EditAction::Backspace { word: false });
+                    }
+                    for _ in 0..(*after_chars).min(4096) {
+                        actions.push(textbox::EditAction::Delete { word: false });
                     }
                 }
                 egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => {
@@ -3698,7 +3985,10 @@ impl Gui {
         }
 
         if finish.is_some() {
+            self.clear_ime_focus();
             ctx.request_repaint();
+        } else {
+            self.emit_ime_output(ctx, r);
         }
 
         InlineEditResult {
@@ -3713,9 +4003,12 @@ impl Gui {
         Some((h.quad.iter().fold(egui::Vec2::ZERO, |a, p| a + p.to_vec2()) / 4.0).to_pos2())
     }
 
-    /// Native Roblox Humanoid overhead nameplates and health bars, rendered as
-    /// depth-tested 3D billboards anchored 1.5 studs above each character Head.
-    #[allow(clippy::too_many_arguments)]
+    /// Native Roblox Humanoid overhead nameplates and health bars anchored
+    /// above each character Head.
+    ///
+    /// Returns screen-space overlay `Shape`s drawn over 3D parts/hats (matching
+    /// Roblox's built-in Humanoid nameplate layer, never Z-buffer clipped by
+    /// hats or accessories) and spliced underneath `ScreenGui`s.
     fn append_humanoid_billboards(
         &mut self,
         ctx: &egui::Context,
@@ -3723,23 +4016,22 @@ impl Gui {
         rect: Rect,
         ppp_out: f32,
         view_proj: &glam::Mat4,
-        view_proj_rz: &glam::Mat4,
-        world_parts: &mut Vec<WorldPart>,
-    ) {
+    ) -> Vec<Shape> {
         let d = inp.doc;
         let root = d.dom.root_ref();
         let players_svc = d.find_child(root, "Players");
-        let local_char = if inp.playing {
+        let local_player = if inp.playing {
             players_svc.and_then(|ps| match d.prop(ps, "LocalPlayer") {
-                Some(Variant::Ref(lp)) if d.exists(lp) => match d.prop(lp, "Character") {
-                    Some(Variant::Ref(ch)) if d.exists(ch) => Some(ch),
-                    _ => None,
-                },
+                Some(Variant::Ref(lp)) if d.exists(lp) => Some(lp),
                 _ => None,
             })
         } else {
             None
         };
+        let local_char = local_player.and_then(|lp| match d.prop(lp, "Character") {
+            Some(Variant::Ref(ch)) if d.exists(ch) => Some(ch),
+            _ => None,
+        });
         let find_head = |model: Ref| -> Option<Ref> {
             children(d, model).into_iter().find(|&c| {
                 d.dom
@@ -3747,31 +4039,36 @@ impl Gui {
                     .is_some_and(|i| i.name == "Head" && doc::is_a(&i.class, "BasePart"))
             })
         };
-        let local_hum = local_char.and_then(|ch| child_of_class(d, ch, "Humanoid"));
         let local_head_pos = local_char
             .and_then(find_head)
             .and_then(|h| match d.prop(h, "CFrame") {
                 Some(Variant::CFrame(cf)) => Some(Vec3::new(cf.position.x, cf.position.y, cf.position.z)),
                 _ => None,
             });
-        // Map Character Ref -> Team color [f32; 3] for non-neutral Players.
-        let mut char_team_colors: Vec<(Ref, [f32; 3])> = Vec::new();
+        // Map Character Ref -> (team RGB, Player.DisplayName) for Players.
+        let mut char_players: Vec<(Ref, Option<[f32; 3]>, Option<String>)> = Vec::new();
         if let Some(ps) = players_svc {
             for p in children(d, ps) {
                 if d.class_of(p).as_deref() != Some("Player") {
-                    continue;
-                }
-                if boolp(d, p, "Neutral", true) {
                     continue;
                 }
                 let Some(Variant::Ref(ch)) = d.prop(p, "Character") else { continue };
                 if !d.exists(ch) {
                     continue;
                 }
-                if let Some(Variant::BrickColor(bc)) = d.prop(p, "TeamColor") {
+                let team_rgb = if boolp(d, p, "Neutral", true) {
+                    None
+                } else if let Some(Variant::BrickColor(bc)) = d.prop(p, "TeamColor") {
                     let c = bc.to_color3uint8();
-                    char_team_colors.push((ch, [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0]));
-                }
+                    Some([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0])
+                } else {
+                    None
+                };
+                let display_name = match d.prop(p, "DisplayName") {
+                    Some(Variant::String(s)) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                };
+                char_players.push((ch, team_rgb, display_name));
             }
         }
         let fade_alpha = |dist: f32, max_d: f32| -> f32 {
@@ -3785,7 +4082,6 @@ impl Gui {
         };
         struct Entry {
             cam_dist: f32,
-            anchor: Vec3,
             center: Pos2,
             font_size: f32,
             name: String,
@@ -3816,7 +4112,11 @@ impl Gui {
                 continue;
             }
             let Some(Variant::CFrame(hcf)) = d.prop(head, "CFrame") else { continue };
-            let anchor = Vec3::new(hcf.position.x, hcf.position.y + 1.5, hcf.position.z);
+            let head_h = match d.prop(head, "Size") {
+                Some(Variant::Vector3(s)) if s.y.is_finite() && s.y > 0.0 => s.y,
+                _ => 1.0,
+            };
+            let anchor = Vec3::new(hcf.position.x, hcf.position.y + head_h * 0.5 + 1.0, hcf.position.z);
             let cam_dist = (anchor - inp.cam.pos).length();
             let eval_dist = local_head_pos.map_or(cam_dist, |lh| (anchor - lh).length());
             let (name_max, health_max) = if ddt == 1 {
@@ -3826,8 +4126,8 @@ impl Gui {
                 )
             } else {
                 (
-                    local_hum.map_or(100.0, |lh| num(d, lh, "NameDisplayDistance", 100.0)),
-                    local_hum.map_or(100.0, |lh| num(d, lh, "HealthDisplayDistance", 100.0)),
+                    local_player.map_or(100.0, |lp| num(d, lp, "NameDisplayDistance", 100.0)),
+                    local_player.map_or(100.0, |lp| num(d, lp, "HealthDisplayDistance", 100.0)),
                 )
             };
             if eval_dist >= name_max && eval_dist >= health_max {
@@ -3846,9 +4146,12 @@ impl Gui {
             let show_hp = health_alpha > 0.0
                 && max_hp > 0.0
                 && (hdt == 1 || (hdt == 0 && hp < max_hp));
+            let char_info = char_players.iter().find(|(ch, ..)| *ch == model);
             let name = match d.prop(hum, "DisplayName") {
                 Some(Variant::String(s)) if !s.is_empty() => s.clone(),
-                _ => d.dom.get_by_ref(model).map(|m| m.name.clone()).unwrap_or_default(),
+                _ => char_info
+                    .and_then(|(_, _, dn)| dn.clone())
+                    .unwrap_or_else(|| d.dom.get_by_ref(model).map(|m| m.name.clone()).unwrap_or_default()),
             };
             let show_name = name_alpha > 0.0 && !name.is_empty();
             if !show_name && !show_hp {
@@ -3877,14 +4180,11 @@ impl Gui {
             } else {
                 12.0
             };
-            let name_color = char_team_colors
-                .iter()
-                .find(|(ch, _)| *ch == model)
-                .map(|(_, c)| *c)
+            let name_color = char_info
+                .and_then(|(_, rgb, _)| *rgb)
                 .unwrap_or([1.0, 1.0, 1.0]);
             entries.push(Entry {
                 cam_dist,
-                anchor,
                 center,
                 font_size,
                 name: if show_name { name } else { String::new() },
@@ -3895,7 +4195,7 @@ impl Gui {
             });
         }
         if entries.is_empty() {
-            return;
+            return Vec::new();
         }
         entries.sort_unstable_by(|a, b| b.cam_dist.total_cmp(&a.cam_dist));
         let font_spec = ("SourceSans".to_string(), 700, false);
@@ -3904,15 +4204,11 @@ impl Gui {
             let h = fonts.row_height(&egui::FontId::new(100.0, family.clone()));
             if h > 1.0 { (100.0 / h).clamp(0.5, 1.2) } else { 0.85 }
         });
-        let width = rect.width().max(1.0);
-        let height = rect.height().max(1.0);
         // Pass 1: lay out all nameplate galleys before reading the final font
         // atlas dimensions so an atlas resize during entry N doesn't leave
         // entries 0..N-1 tessellated with stale UVs.
-        let mut laid_out: Vec<(f32, f32, Vec<Shape>)> = Vec::with_capacity(entries.len());
+        let mut laid_out: Vec<Vec<Shape>> = Vec::with_capacity(entries.len());
         for e in entries {
-            let clip_rz = *view_proj_rz * e.anchor.extend(1.0);
-            let depth = if clip_rz.w <= 1e-6 { 1.0 } else { clip_rz.z / clip_rz.w };
             let mut shapes: Vec<Shape> = Vec::new();
             if !e.name.is_empty() {
                 let c = e.name_color;
@@ -3981,43 +4277,23 @@ impl Gui {
                     ));
                 }
             }
-            laid_out.push((depth, e.cam_dist, shapes));
+            laid_out.push(shapes);
         }
         // Pass 2: tessellate all laid-out billboards with the final font atlas size.
         let atlas = ctx.fonts(|f| f.font_image_size());
-        let mut local_tess = Tessellator::new(
-            ppp_out,
-            TessellationOptions::default(),
-            atlas,
-            Vec::new(),
-        );
-        let mut world_part: Vec<rustudio_render::world_gui::GuiBatch> = Vec::new();
-        for (depth, cam_dist, shapes) in laid_out {
+        let mut local_tess = GuiTessellator::new(ppp_out, ctx.pixels_per_point(), atlas);
+        let mut overlay_shapes: Vec<Shape> = Vec::new();
+        for shapes in laid_out {
             for shape in shapes {
                 let mut mesh = Mesh::default();
                 local_tess.tessellate_shape(shape, &mut mesh);
                 if mesh.is_empty() {
                     continue;
                 }
-                let verts = mesh.vertices.iter().map(|v| rustudio_render::world_gui::GuiVertex {
-                    ndc: [
-                        (v.pos.x - rect.min.x) / width * 2.0 - 1.0,
-                        1.0 - (v.pos.y - rect.min.y) / height * 2.0,
-                    ],
-                    depth,
-                    uv: [v.uv.x, v.uv.y],
-                    color: v.color.to_array(),
-                    light: [1.0; 3],
-                    dist: cam_dist,
-                    alpha_mul: 1.0,
-                    ..Default::default()
-                });
-                rustudio_render::world_gui::push(&mut world_part, mesh.texture_id, verts, &mesh.indices);
+                overlay_shapes.push(Shape::Mesh(mesh.into()));
             }
         }
-        if !world_part.is_empty() {
-            world_parts.push(WorldPart::Batches(world_part));
-        }
+        overlay_shapes
     }
 }
 
@@ -5217,7 +5493,7 @@ mod device_screen_tests {
         let mut gui = Gui::default();
         gui.sync_roots(&mut d);
         let mut store = AssetStore::default();
-        let mut draw_once = |gui: &mut Gui, d: &Document| {
+        let mut draw_once = |gui: &mut Gui, d: &Document| -> (usize, usize) {
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 let mut painter = ui.painter().clone();
                 painter.set_clip_rect(rect);
@@ -5238,15 +5514,15 @@ mod device_screen_tests {
                 );
             });
             out.textures_delta.clear();
-            gui.world_batches.len()
+            (gui.drawn, gui.world_batches.len())
         };
         assert!(!gui.humanoid_roots.is_empty(), "sync_roots must track Workspace Humanoids (roots_doc={} doc_id={})", gui.roots_doc, d.id);
-        let batches = draw_once(&mut gui, &d);
-        assert!(batches > 0, "NPC Humanoid nameplate should emit world GUI batches (humanoids={})", gui.humanoid_roots.len());
+        let (overlay, batches) = draw_once(&mut gui, &d);
+        assert!(overlay > 0 && batches == 0, "Humanoid overhead nameplate must draw over 3D parts in overlay layer (overlay={overlay}, batches={batches})");
 
         // DisplayDistanceType = None (2) hides the nameplate.
         d.set_prop_live(hum, "DisplayDistanceType".into(), Variant::Enum(Enum::from_u32(2)));
-        assert_eq!(draw_once(&mut gui, &d), 0, "DisplayDistanceType=None must hide nameplate");
+        assert_eq!(draw_once(&mut gui, &d), (0, 0), "DisplayDistanceType=None must hide nameplate");
 
         // Re-enable, then mark as LocalPlayer.Character -> hidden.
         d.set_prop_live(hum, "DisplayDistanceType".into(), Variant::Enum(Enum::from_u32(0)));
@@ -5254,7 +5530,7 @@ mod device_screen_tests {
         let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
         d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
         d.set_prop_live(lp, "Character".into(), Variant::Ref(npc));
-        assert_eq!(draw_once(&mut gui, &d), 0, "LocalPlayer's own Humanoid nameplate must be hidden");
+        assert_eq!(draw_once(&mut gui, &d), (0, 0), "LocalPlayer's own Humanoid nameplate must be hidden");
     }
 
     #[test]
@@ -5355,6 +5631,191 @@ mod device_screen_tests {
             up_events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == btn)),
             "Active=true child Frame must not block MouseButton1Click on parent ImageButton: {up_events:?}"
         );
+    }
+
+    /// Regression test: focusing a Roblox TextBox (Play mode) or Edit-mode inline
+    /// TextLabel/TextBox must populate `PlatformOutput::ime` and
+    /// `mutable_text_under_cursor` (so web/mobile browsers open the soft keyboard),
+    /// apply mobile IME `Commit` + `DeleteSurrounding` events, publish unobscured
+    /// web text hit rects, and clear IME output on blur.
+    #[test]
+    fn textbox_and_inline_edit_publish_ime_and_handle_mobile_ime_events() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let cg = d
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| d.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let sg = d.insert(cg, InstanceBuilder::new("ScreenGui").with_name("ExperienceChat"));
+        let group = d.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_name("InputGroup")
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 16), UDim::new(0.0, 200))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 260), UDim::new(0.0, 38)))),
+        );
+        let tb = d.insert(
+            group,
+            InstanceBuilder::new("TextBox")
+                .with_name("TextBox")
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 16), UDim::new(0.0, 0))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.0, -56), UDim::new(1.0, 0))))
+                .with_property("Text", Variant::String("helo".into())),
+        );
+        let _send = d.insert(
+            group,
+            InstanceBuilder::new("TextButton")
+                .with_name("SendButton")
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(1.0, -35), UDim::new(0.0, 3))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 32), UDim::new(0.0, 32)))),
+        );
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(480.0, 320.0));
+        let cam = Camera::default();
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        gui.input_inset = Some(0.0);
+        gui.sync_roots(&mut d);
+        let mut store = AssetStore::default();
+
+        // 1. Draw once in Play mode and verify web_text_hit_rects includes the
+        //    TextBox/pill while excluding SendButton on the right edge.
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(rect);
+        let mut out0 = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                let mut painter = ui.painter().clone();
+                painter.set_clip_rect(rect);
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc: &d,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+                let (single, double) = gui.web_text_hit_rects(
+                    &d,
+                    ui.ctx(),
+                    Some(ui.layer_id()),
+                    true,
+                    None,
+                );
+                assert!(!single.is_empty(), "Play-mode TextBox must appear in single-tap web rects");
+                assert!(double.is_empty(), "Play mode must not populate double-tap Edit-mode rects");
+                // Every single-tap rect must stop before SendButton (left edge at 16 + 260 - 35 = 241).
+                for r in &single {
+                    assert!(
+                        r[2] <= 241.5,
+                        "TextBox web rect must exclude overlapping SendButton on right edge: {r:?}"
+                    );
+                }
+            });
+        });
+        out0.textures_delta.clear();
+        assert!(out0.platform_output.ime.is_none(), "unfocused TextBox should not emit IME");
+
+        // 2. Tap the left padding of the chat InputGroup pill via multi-touch:
+        //    chat_pill_hit should focus `tb` and keyboard() should emit PlatformOutput::ime.
+        let pill_left_tap = Pos2::new(22.0, 219.0 + mech::GUI_TOP_INSET);
+        let mut raw1 = egui::RawInput::default();
+        raw1.screen_rect = Some(rect);
+        let mut out1 = ctx.run_ui(raw1, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                let _ = gui.input_touches(ui.ctx(), rect, &[(1, 0, pill_left_tap)]);
+                assert_eq!(gui.focus, Some(tb), "tapping chat pill padding must focus TextBox");
+                assert!(gui.keyboard(ui.ctx(), &d));
+            });
+        });
+        out1.textures_delta.clear();
+        assert!(
+            out1.platform_output.ime.is_some(),
+            "focused Play-mode TextBox must publish PlatformOutput::ime for mobile web keyboard"
+        );
+        assert!(
+            out1.platform_output.mutable_text_under_cursor,
+            "focused Play-mode TextBox must set mutable_text_under_cursor"
+        );
+
+        // 3. Move cursor to end, then apply mobile IME DeleteSurrounding + Commit
+        //    (e.g. Android Gboard / iOS autocorrect: "helo|" -> "hello!").
+        let mut raw2 = egui::RawInput::default();
+        raw2.screen_rect = Some(rect);
+        raw2.events = vec![
+            egui::Event::Key {
+                key: egui::Key::End,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                before_chars: 1,
+                after_chars: 0,
+            }),
+            egui::Event::Ime(egui::ImeEvent::Commit("lo!".into())),
+        ];
+        let mut out2 = ctx.run_ui(raw2, |ui| {
+            assert!(gui.keyboard(ui.ctx(), &d));
+        });
+        out2.textures_delta.clear();
+        let last_text = gui.events.iter().rev().find_map(|ev| match ev {
+            GuiEvent::TextBoxUpdate { r, text: Some(t), .. } if *r == tb => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(last_text.as_deref(), Some("hello!"), "IME DeleteSurrounding + Commit must edit TextBox");
+        assert!(out2.platform_output.ime.is_some());
+
+        // 4. External blur clears focus and stops emitting IME.
+        let mut raw3 = egui::RawInput::default();
+        raw3.screen_rect = Some(rect);
+        let mut out3 = ctx.run_ui(raw3, |ui| {
+            gui.blur_focus(ui.ctx());
+            assert!(!gui.keyboard(ui.ctx(), &d));
+        });
+        out3.textures_delta.clear();
+        assert!(out3.platform_output.ime.is_none(), "blurred TextBox must stop emitting IME");
+
+        // 5. Edit-mode inline text edit on a TextLabel also publishes IME and handles IME Commit.
+        let lbl = d.insert(
+            sg,
+            InstanceBuilder::new("TextLabel")
+                .with_name("Title")
+                .with_property("Text", Variant::String("Hi".into())),
+        );
+        let mut raw4 = egui::RawInput::default();
+        raw4.screen_rect = Some(rect);
+        let mut out4 = ctx.run_ui(raw4, |ui| {
+            gui.focus_inline_edit(ui.ctx(), &d, lbl, None, false);
+        });
+        out4.textures_delta.clear();
+        assert!(
+            out4.platform_output.ime.is_some(),
+            "focus_inline_edit must emit PlatformOutput::ime on the opening frame"
+        );
+        let mut raw5 = egui::RawInput::default();
+        raw5.screen_rect = Some(rect);
+        raw5.events = vec![
+            egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
+                before_chars: 1,
+                after_chars: 0,
+            }),
+            egui::Event::Ime(egui::ImeEvent::Commit("ey".into())),
+        ];
+        let mut inline_res = InlineEditResult::default();
+        let mut out5 = ctx.run_ui(raw5, |ui| {
+            inline_res = gui.inline_edit_keyboard(ui.ctx(), &d, lbl, false);
+        });
+        out5.textures_delta.clear();
+        assert_eq!(inline_res.text.as_deref(), Some("Hey"));
+        assert!(out5.platform_output.ime.is_some());
+        gui.blur_inline_edit(lbl);
     }
 }
 

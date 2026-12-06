@@ -298,6 +298,34 @@ fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Re
 
 impl Editor {
     pub fn explorer_ui(&mut self, ui: &mut egui::Ui) {
+        let inspected = self
+            .game
+            .play
+            .as_ref()
+            .filter(|p| p.multi_window)
+            .and_then(|p| p.inspected_client)
+            .filter(|&idx| {
+                self.game
+                    .play
+                    .as_ref()
+                    .is_some_and(|p| idx < p.client_windows.len())
+            });
+        if let Some(idx) = inspected {
+            if let Some(p) = self.game.play.as_mut() {
+                std::mem::swap(&mut self.game.doc, &mut p.client_windows[idx].doc);
+            }
+        }
+        self.explorer_ui_inner(ui);
+        if let Some(idx) = inspected {
+            if let Some(p) = self.game.play.as_mut() {
+                if idx < p.client_windows.len() {
+                    std::mem::swap(&mut self.game.doc, &mut p.client_windows[idx].doc);
+                }
+            }
+        }
+    }
+
+    fn explorer_ui_inner(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("explorer_build");
         // The keyboard belongs to the Explorer after a click in it.
         let panel = ui.max_rect();
@@ -305,27 +333,119 @@ impl Editor {
             self.explorer.focused = panel.contains(p);
         }
         // During Play: which DataModel to inspect.
-        if let Some(showing) = self.game
+        if let Some((showing, client_count, viewed_client, multi_client, multi_window, inspected_client, client_names)) = self
+            .game
             .play
             .as_ref()
             .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
-            .map(|p| p.showing)
+            .map(|p| {
+                (
+                    p.showing,
+                    p.client_count,
+                    p.viewed_client,
+                    p.multi_client,
+                    p.multi_window,
+                    p.inspected_client,
+                    p.client_names.clone(),
+                )
+            })
         {
             use rustudio_engine::runtime::Side;
-            let mut pick = showing;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("View").small().color(theme::text_dim()));
-                let r = ui
-                    .selectable_value(&mut pick, Side::Server, "Server")
-                    .on_hover_text("The server's DataModel: Scripts, ServerStorage, physics");
-                self.ui_rects.insert("view.server", r.rect);
-                let r = ui
-                    .selectable_value(&mut pick, Side::Client, "Client")
-                    .on_hover_text("The client's DataModel: what replicated, plus LocalScript changes");
-                self.ui_rects.insert("view.client", r.rect);
-            });
-            if pick != showing {
-                self.show_play_side(pick);
+            if multi_window || multi_client || client_count > 1 {
+                let selected_label = if multi_window {
+                    match inspected_client.filter(|&i| i < client_count) {
+                        Some(idx) => client_names
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Player{}", idx + 1)),
+                        None => "Server".to_string(),
+                    }
+                } else if showing == Side::Server {
+                    "Server".to_string()
+                } else {
+                    client_names
+                        .get(viewed_client)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Player{}", viewed_client + 1))
+                };
+                let mut pick_server = false;
+                let mut pick_client: Option<usize> = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("View").small().color(theme::text_dim()));
+                    let r = egui::ComboBox::from_id_salt("explorer_play_view_picker")
+                        .width(108.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            let is_srv = if multi_window {
+                                inspected_client.is_none()
+                            } else {
+                                showing == Side::Server
+                            };
+                            if ui
+                                .selectable_label(is_srv, "Server")
+                                .on_hover_text("The server's DataModel: Scripts, ServerStorage, physics")
+                                .clicked()
+                                && !is_srv
+                            {
+                                pick_server = true;
+                            }
+                            for idx in 0..client_count {
+                                let label = client_names
+                                    .get(idx)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("Player{}", idx + 1));
+                                let active = if multi_window {
+                                    inspected_client == Some(idx)
+                                } else {
+                                    showing == Side::Client && viewed_client == idx
+                                };
+                                if ui
+                                    .selectable_label(active, &label)
+                                    .on_hover_text(format!("{label}'s client DataModel"))
+                                    .clicked()
+                                    && !active
+                                {
+                                    pick_client = Some(idx);
+                                }
+                            }
+                        })
+                        .response;
+                    self.ui_rects.insert("view.server", r.rect);
+                    self.ui_rects.insert("view.client", r.rect);
+                });
+                if pick_server {
+                    if multi_window {
+                        if let Some(p) = self.game.play.as_mut() {
+                            p.inspected_client = None;
+                        }
+                    } else {
+                        self.show_play_side(Side::Server);
+                    }
+                } else if let Some(idx) = pick_client {
+                    if multi_window {
+                        if let Some(p) = self.game.play.as_mut() {
+                            p.inspected_client = Some(idx);
+                        }
+                    } else {
+                        self.show_play_client(idx);
+                    }
+                }
+            } else {
+                let mut pick = showing;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("View").small().color(theme::text_dim()));
+                    let r = ui
+                        .selectable_value(&mut pick, Side::Server, "Server")
+                        .on_hover_text("The server's DataModel: Scripts, ServerStorage, physics");
+                    self.ui_rects.insert("view.server", r.rect);
+                    let r = ui
+                        .selectable_value(&mut pick, Side::Client, "Client")
+                        .on_hover_text("The client's DataModel: what replicated, plus LocalScript changes");
+                    self.ui_rects.insert("view.client", r.rect);
+                });
+                if pick != showing {
+                    self.show_play_side(pick);
+                }
             }
         }
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
@@ -1288,6 +1408,12 @@ impl Editor {
                     actions.push(RowAction::ExportGltf);
                     ui.close();
                 }
+                if let Some(asset) = rustudio_core::asset_import::exportable_asset_of(&self.game.doc, r) {
+                    if item(ui, asset.menu_label, true) {
+                        actions.push(RowAction::ExportAssetFile(r));
+                        ui.close();
+                    }
+                }
                 if item(ui, "Save to File…", true) {
                     actions.push(RowAction::SaveSelection);
                     ui.close();
@@ -1463,6 +1589,7 @@ impl Editor {
             RowAction::SaveSelection => self.save_selection(),
             RowAction::ExportObj => self.export_obj_selection(),
             RowAction::ExportGltf => self.export_gltf_selection(),
+            RowAction::ExportAssetFile(r) => self.export_asset_file(r),
             RowAction::PublishAsPlugin => self.publish_as_plugin(),
             RowAction::GroupFolder => {
                 let sel = self.game.doc.selection.clone();
@@ -1517,6 +1644,7 @@ enum RowAction {
     SaveSelection,
     ExportObj,
     ExportGltf,
+    ExportAssetFile(Ref),
     PublishAsPlugin,
     Action(&'static str),
     SelectChildren(Ref),

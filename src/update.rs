@@ -263,11 +263,12 @@ impl Updater {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(600)))
-        .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+    rustudio_account::http::agent_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(600)))
+            .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
+            .build(),
+    )
 }
 
 fn get(url: &str) -> Result<Vec<u8>, String> {
@@ -345,6 +346,8 @@ fn asset_suffix() -> Option<&'static str> {
         Some("windows-x64.zip")
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some("linux-x86_64.tar.gz")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("linux-aarch64.tar.gz")
     } else {
         None
     }

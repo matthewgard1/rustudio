@@ -2370,6 +2370,7 @@ pub mod plugins {
 
     pub const APIS: &str = "https://apis.roblox.com";
     pub const PLUGIN_METADATA_URL: &str = "https://apis.roblox.com/studio-user-data-api/plugin-metadata";
+    pub const PLUGIN_METADATA_BATCH_URL: &str = "https://apis.roblox.com/studio-user-data-api/plugin-metadata/batch";
     pub const PLUGIN_INFO_URL: &str = "https://apis.roblox.com/studio-plugin-api/v1/plugins";
     pub const ITEM_DETAILS_URL: &str = "https://apis.roblox.com/toolbox-service/v1/items/details";
     pub const PERMISSIONS_URL: &str = "https://apis.roblox.com/studio-user-settings/plugin-permissions/v2/plugins";
@@ -2713,6 +2714,82 @@ pub mod plugins {
             .into_iter()
             .filter(|p| seen.insert(p.plugin_asset_id))
             .collect())
+    }
+
+    async fn send_json_csrf_async(
+        s: &Session,
+        method: &str,
+        url: &str,
+        body: &[u8],
+    ) -> std::result::Result<(u16, String), Failure> {
+        let mut wait_ms = 2000u32;
+        loop {
+            let (st, t) = s
+                .send_csrf_async(method, url, "application/json", body)
+                .await
+                .map_err(http_err)?;
+            if st != 429 || wait_ms > 8000 {
+                return Ok((st, t));
+            }
+            web_http::sleep_ms(wait_ms).await;
+            wait_ms *= 2;
+        }
+    }
+
+    pub async fn upsert_metadata_async(s: &Session, row: &CloudPlugin) -> std::result::Result<(), Failure> {
+        let body = serde_json::to_vec(row).map_err(|e| Failure::Other(e.to_string()))?;
+        let (st, t) = send_json_csrf_async(s, "PATCH", PLUGIN_METADATA_URL, &body).await?;
+        if (200..300).contains(&st) {
+            return Ok(());
+        }
+        if st == 404 {
+            let (st2, t2) = send_json_csrf_async(s, "POST", PLUGIN_METADATA_URL, &body).await?;
+            if (200..300).contains(&st2) {
+                return Ok(());
+            }
+            return Err(Failure::from_reply(st2, &t2));
+        }
+        Err(Failure::from_reply(st, &t))
+    }
+
+    pub async fn create_metadata_async(s: &Session, row: &CloudPlugin) -> std::result::Result<(), Failure> {
+        let body = serde_json::to_vec(row).map_err(|e| Failure::Other(e.to_string()))?;
+        let (st, t) = send_json_csrf_async(s, "POST", PLUGIN_METADATA_URL, &body).await?;
+        if (200..300).contains(&st) {
+            return Ok(());
+        }
+        if st == 409 {
+            let (st2, t2) = send_json_csrf_async(s, "PATCH", PLUGIN_METADATA_URL, &body).await?;
+            if (200..300).contains(&st2) {
+                return Ok(());
+            }
+            return Err(Failure::from_reply(st2, &t2));
+        }
+        Err(Failure::from_reply(st, &t))
+    }
+
+    pub async fn update_metadata_batch_async(
+        s: &Session,
+        rows: &[CloudPlugin],
+    ) -> std::result::Result<(), Failure> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(rows).map_err(|e| Failure::Other(e.to_string()))?;
+        let (st, t) = send_json_csrf_async(s, "PATCH", PLUGIN_METADATA_BATCH_URL, &body).await?;
+        if (200..300).contains(&st) {
+            return Ok(());
+        }
+        Err(Failure::from_reply(st, &t))
+    }
+
+    pub async fn delete_metadata_async(s: &Session, asset_id: u64) -> std::result::Result<(), Failure> {
+        let url = format!("{PLUGIN_METADATA_URL}/{asset_id}");
+        let (st, t) = send_json_csrf_async(s, "DELETE", &url, b"").await?;
+        if (200..300).contains(&st) || st == 404 {
+            return Ok(());
+        }
+        Err(Failure::from_reply(st, &t))
     }
 
     pub async fn plugin_info_async(

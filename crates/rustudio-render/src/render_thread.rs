@@ -16,7 +16,7 @@
 //!
 //! RUSTUDIO_RENDER_THREAD=0 performs on the calling thread.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 
 use egui_wgpu::wgpu;
@@ -39,13 +39,16 @@ struct Thread {
 }
 
 static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
+    // (the window's painter joins this thread / flushes HELD before egui's paint)
+    egui_wgpu::prewarm::set_before_paint(wait);
     if cfg!(target_arch = "wasm32") || std::env::var("RUSTUDIO_RENDER_THREAD").is_ok_and(|v| v == "0") {
         return None;
     }
-    // (the window's painter joins this thread before egui's paint)
-    egui_wgpu::prewarm::set_before_paint(wait);
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
-    let spawned = std::thread::Builder::new().name("rustudio-render".into()).spawn(move || {
+    let spawned = std::thread::Builder::new()
+        .name("rustudio-render".into())
+        .stack_size(crate::SHADER_STACK_SIZE)
+        .spawn(move || {
         // (waits for this initializer to finish)
         let Some(me) = THREAD.as_ref() else { return };
         for job in rx {
@@ -72,10 +75,33 @@ static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
 });
 /// Jobs handed to the thread so far.
 static SENT: AtomicU64 = AtomicU64::new(0);
+/// Forces all jobs onto the calling thread (set on OpenGL / `Backend::Gl`,
+/// where `wgpu-hal` guards the single GL context with a mutex that panics on
+/// >1 s cross-thread contention on Windows WGL).
+static INLINE: AtomicBool = AtomicBool::new(false);
+
+/// Forces all future `run`/`finish`/`perform` work onto the calling thread.
+/// Joins any already-queued jobs first so submission order is preserved.
+pub fn set_inline(inline: bool) {
+    if inline {
+        egui_wgpu::prewarm::set_before_paint(wait);
+        wait();
+    }
+    INLINE.store(inline, Ordering::Release);
+}
+
+/// Whether `run`/`finish`/`perform` execute synchronously on the calling thread.
+pub fn is_inline() -> bool {
+    INLINE.load(Ordering::Acquire)
+}
 
 /// Runs `job` on the render thread after the work handed over before it
 /// (here, now, without one).
 pub fn run(job: impl FnOnce() + Send + 'static) {
+    if INLINE.load(Ordering::Acquire) {
+        job();
+        return;
+    }
     let Some(t) = THREAD.as_ref() else {
         job();
         return;
@@ -340,5 +366,19 @@ mod tests {
         let held = W.enter().unwrap();
         assert!(!W.quiesce(std::time::Duration::from_millis(20)));
         drop(held);
+    }
+
+    #[test]
+    fn inline_runs_on_calling_thread() {
+        let caller = std::thread::current().id();
+        super::set_inline(true);
+        assert!(super::is_inline());
+        let ran_on = Arc::new(Mutex::new(None));
+        let slot = ran_on.clone();
+        super::run(move || {
+            *slot.lock().unwrap() = Some(std::thread::current().id());
+        });
+        super::set_inline(false);
+        assert_eq!(*ran_on.lock().unwrap(), Some(caller));
     }
 }

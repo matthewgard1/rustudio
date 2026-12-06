@@ -940,4 +940,62 @@ M["ScriptProfilerService.DeserializeJSON"] = function(_, json)
 	return data
 end
 
+------------------------------------------------------------ LinkingService
+local linking_urls = {} -- url -> true
+local linking_last_url = nil
+local linking_pending_url = nil
+local linking_delivering = false
+
+M["LinkingService.RegisterLuaUrl"] = function(_, url)
+	linking_urls[str_arg(url, 1)] = true
+end
+M["LinkingService.IsUrlRegistered"] = function(_, url)
+	return linking_urls[str_arg(url, 1)] == true
+end
+M["LinkingService.DetectUrl"] = function(self, url)
+	local u = str_arg(url, 1)
+	linking_last_url = u
+	if linking_delivering then
+		rs.fire(self, "OnLuaUrl", u)
+	else
+		linking_pending_url = u
+	end
+end
+M["LinkingService.GetLastLuaUrl"] = function()
+	return linking_last_url
+end
+M["LinkingService.GetAndClearLastPendingUrl"] = function()
+	local u = linking_pending_url
+	linking_pending_url = nil
+	if u ~= nil then
+		return { url = u }
+	end
+	return {}
+end
+M["LinkingService.StartLuaUrlDelivery"] = function(self)
+	linking_delivering = true
+	if linking_pending_url ~= nil then
+		local u = linking_pending_url
+		linking_pending_url = nil
+		rs.fire(self, "OnLuaUrl", u)
+	end
+end
+M["LinkingService.StopLuaUrlDelivery"] = function()
+	linking_delivering = false
+end
+M["LinkingService.OpenUrl"] = function(_, url)
+	str_arg(url, 1)
+	return false
+end
+M["LinkingService.SupportsSwitchToSettingsApp"] = function()
+	return false
+end
+M["LinkingService.SwitchToSettingsApp"] = function() end
+M["LinkingService.CreateInternalDlic"] = function()
+	return nil
+end
+M["LinkingService.DetectDlic"] = function()
+	return nil
+end
+
 return M

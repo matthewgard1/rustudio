@@ -725,6 +725,10 @@ impl Editor {
                 local_space: self.game.local_space,
                 collisions: self.collisions,
                 join_surfaces: self.join_surfaces,
+                physical_drag: self.physical_drag,
+                part_snap: self.part_snap,
+                use_bounding_boxes: self.use_bounding_boxes,
+                align_dragged: self.align_dragged,
             });
         }
         // GetSelectedRibbonTool reads the editor's tool; while a plugin is

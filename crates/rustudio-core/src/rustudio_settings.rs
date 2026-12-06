@@ -1121,6 +1121,16 @@ pub fn weak_gpu() -> bool {
 
 /// A Performance row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
+    if cfg!(target_os = "ios") {
+        return match key {
+            "resolution" => Some("75"),
+            "ssao" => Some("off"),
+            "shadows" => Some("reduced"),
+            "grass" => Some("reduced"),
+            "present" => Some("fifo"),
+            _ => None,
+        };
+    }
     (key == "quality" && weak_gpu()).then_some("automatic")
 }
 
@@ -1405,6 +1415,40 @@ pub fn set_mobile_ui(enabled: bool) {
     MOBILE_UI_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
 }
 
+static TOUCH_DEVICE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=unset, 1=false, 2=true
+
+/// True when the host device is touch-primary / has no fine mouse pointer
+/// (Android/iOS native or mobile/tablet web browser), independent of whether
+/// the user chose Mobile UI or Desktop UI.
+pub fn touch_device() -> bool {
+    match TOUCH_DEVICE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => cfg!(any(target_os = "android", target_os = "ios")),
+    }
+}
+
+pub fn set_touch_device(enabled: bool) {
+    TOUCH_DEVICE_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+static DESKTOP_FLY_PAD_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=auto, 1=false, 2=true
+
+/// Shows the Edit-mode on-screen movement gizmos (fly joystick + altitude rocker)
+/// inside the Desktop UI 3D viewport. Defaults to on for touch-primary devices
+/// and off for mouse+keyboard desktops until toggled.
+pub fn desktop_fly_pad() -> bool {
+    match DESKTOP_FLY_PAD_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => touch_device(),
+    }
+}
+
+pub fn set_desktop_fly_pad(enabled: bool) {
+    DESKTOP_FLY_PAD_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
 static POINTER_LOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// HTML5 Pointer Lock for camera orbit, Shift Lock, and First Person on web (on by default).
@@ -1414,6 +1458,29 @@ pub fn pointer_lock() -> bool {
 
 pub fn set_pointer_lock(enabled: bool) {
     POINTER_LOCK_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Number of simulated clients in Play (`--clients N` or `RUSTUDIO_CLIENTS`).
+/// 0 = unset (defaults to 1).
+static CLI_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_clients(n: usize) {
+    CLI_CLIENTS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn clients() -> usize {
+    let n = CLI_CLIENTS.load(std::sync::atomic::Ordering::Relaxed);
+    if n > 0 {
+        return n;
+    }
+    if let Ok(v) = std::env::var("RUSTUDIO_CLIENTS") {
+        if let Ok(parsed) = v.trim().parse::<usize>() {
+            if parsed >= 1 {
+                return parsed;
+            }
+        }
+    }
+    1
 }
 
 #[cfg(test)]

@@ -116,8 +116,14 @@ pub struct ClientJoints {
     /// poses in a row it is posed untracked (every frame, as before) for a
     /// while, then tried again.
     tracks: rustc_hash::FxHashMap<Ref, RigTrack>,
-    /// Camera position used on `wasm32` to distance-LOD distant animated NPC rigs.
+    /// Camera position used to distance-LOD distant animated NPC rigs
+    /// (`wasm32` or multi-window clients whose 3D scene is rendered from the
+    /// server DataModel).
     cam_pos: Option<glam::Vec3>,
+    /// Distance-LOD mode: `0` = off (full rate), `1` = focused multi-window /
+    /// wasm32 (full within 100 studs, 1/4 at 100..220, 1/8 beyond), `2` =
+    /// unfocused multi-window background client (1/2 within 80 studs, 1/6 beyond).
+    lod_mode: u8,
     /// Rigs that have been posed at least once (so LOD never leaves a distant rig in T-pose).
     posed_once: HashSet<Ref>,
     /// Joints and parts read by `solve_rest`: when no journal mark touches any
@@ -275,9 +281,36 @@ fn joint_transform(joint: &Instance, ident: Xform) -> Xform {
     t
 }
 
+fn is_rig_or_joint_mark(m: &doc::Mark) -> bool {
+    match *m {
+        doc::Mark::Tree(_) => true,
+        doc::Mark::Prop(_, k) => matches!(
+            k.as_str(),
+            "CFrame"
+                | "Transform"
+                | "CurrentAngle"
+                | "C0"
+                | "C1"
+                | "Part0"
+                | "Part1"
+                | "Attachment0"
+                | "Attachment1"
+                | "Enabled"
+                | "Anchored"
+                | "PrimaryPart"
+        ),
+    }
+}
+
 impl ClientJoints {
     pub fn set_camera_pos(&mut self, pos: glam::Vec3) {
         self.cam_pos = Some(pos);
+    }
+
+    /// Configures distance-LOD for server-owned rigs (`0` = off, `1` = focused
+    /// multi-window client, `2` = unfocused background multi-window client).
+    pub fn set_lod_mode(&mut self, mode: u8) {
+        self.lod_mode = mode;
     }
 
     /// Places the client-only parts of `cd` (the client's DataModel) from
@@ -286,10 +319,32 @@ impl ClientJoints {
         // (Read first: pose_rigs keeps its rigs' joint lists by it. Its own
         // writes are CFrames, which only matter here as tree changes.)
         let marks = cd.marks_for(doc::Reader::ClientJoints);
-        self.note_rig_trees(cd, &marks);
-        self.rig_marks(cd, &marks);
-        self.pose_rigs_with(cd, |root, _model| c2s.contains_key(&root));
-        self.solve_rest(cd, c2s, marks);
+        // Fast path: when called a second time in the same frame (e.g.
+        // `p6d_client_joints` after `p6b_lua`) and no joint/rig/CFrame/tree
+        // property changed since the last solve, skip re-posing untracked rigs.
+        if let doc::Marks::Some(ref list) = marks {
+            if cd.id == self.doc_id
+                && self.frame > 0
+                && !self.controllers_dirty
+                && self.rest_solved
+                && !list.iter().any(is_rig_or_joint_mark)
+            {
+                return;
+            }
+        }
+        {
+            let _s = rustudio_core::bench::scope("cj_rig_marks");
+            self.note_rig_trees(cd, &marks);
+            self.rig_marks(cd, &marks);
+        }
+        {
+            let _s = rustudio_core::bench::scope("cj_pose_rigs");
+            self.pose_rigs_with(cd, |root, _model| c2s.contains_key(&root));
+        }
+        {
+            let _s = rustudio_core::bench::scope("cj_solve_rest");
+            self.solve_rest(cd, c2s, marks);
+        }
         // What this solve wrote is its own output, not news to it: only the
         // CFrames of the parts it placed (no tree changes), all already in
         // the poses it keeps (`posed`).
@@ -945,28 +1000,36 @@ impl ClientJoints {
                 continue;
             }
             let Some(at) = cframe(cd, root, ukey!("CFrame")) else { continue };
-            // On single-threaded wasm32, distance-LOD distant animated NPC rigs
-            // so mobs across the map don't pose + write DOM CFrames 4x/frame.
-            #[cfg(target_arch = "wasm32")]
-            if let Some(cam) = self.cam_pos {
-                if self.posed_once.contains(&model) {
-                    let d2 = (at.pos - cam).length_squared();
-                    let stride = if d2 > 220.0 * 220.0 {
-                        6
-                    } else if d2 > 100.0 * 100.0 {
-                        3
+            // Distance-LOD distant animated NPC rigs on `wasm32` and on
+            // multi-window clients (whose 3D meshes are rendered from the
+            // server DataModel) so distant mobs don't pose + replicate hundreds
+            // of DOM CFrames into every client every frame.
+            let lod = if cfg!(target_arch = "wasm32") {
+                self.lod_mode.max(1)
+            } else {
+                self.lod_mode
+            };
+            if lod > 0 {
+                if let Some(cam) = self.cam_pos {
+                    if self.posed_once.contains(&model) {
+                        let d2 = (at.pos - cam).length_squared();
+                        let stride: u64 = if lod >= 2 {
+                            if d2 > 80.0 * 80.0 { 6 } else { 2 }
+                        } else if d2 > 220.0 * 220.0 {
+                            8
+                        } else if d2 > 100.0 * 100.0 {
+                            4
+                        } else {
+                            1
+                        };
+                        if stride > 1 && (self.frame + rig_idx as u64) % stride != 0 {
+                            continue;
+                        }
                     } else {
-                        1
-                    };
-                    if stride > 1 && (self.frame + rig_idx as u64) % stride != 0 {
-                        continue;
+                        self.posed_once.insert(model);
                     }
-                } else {
-                    self.posed_once.insert(model);
                 }
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = rig_idx;
             let kept = self.posed.get(&model).map(|p| p.root) == Some(root);
             if kept {
                 kept_count += 1;
@@ -989,7 +1052,13 @@ impl ClientJoints {
                         t.dirty_streak = t.dirty_streak.saturating_add(1);
                     }
                     if t.dirty_streak >= 4 {
-                        *t = RigTrack { tracked: false, dirty_streak: 0, untracked_until: frame + 64 };
+                        // Stagger expiry across rigs so animating NPCs don't
+                        // re-track and trigger a full `read_by` sweep on one frame.
+                        *t = RigTrack {
+                            tracked: false,
+                            dirty_streak: 0,
+                            untracked_until: frame + 64 + (rig_idx as u64 % 32),
+                        };
                         false
                     } else {
                         t.tracked = true;

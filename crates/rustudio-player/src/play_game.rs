@@ -49,12 +49,12 @@ pub struct PlayInput {
 /// Mouse presses accepted by the 3D world. Their matching releases belong
 /// to it even if the pointer moves over a GUI or outside the viewport.
 #[derive(Default)]
-struct WorldMouseButtons {
+pub(crate) struct WorldMouseButtons {
     held: [bool; 2],
 }
 
 impl WorldMouseButtons {
-    fn event(&mut self, button: u8, pressed: bool, accepts_press: bool) -> bool {
+    pub(crate) fn event(&mut self, button: u8, pressed: bool, accepts_press: bool) -> bool {
         let Some(held) = button.checked_sub(1).and_then(|index| self.held.get_mut(usize::from(index))) else {
             return false;
         };
@@ -69,7 +69,7 @@ impl WorldMouseButtons {
         }
     }
 
-    fn is_held(&self, button: u8) -> bool {
+    pub(crate) fn is_held(&self, button: u8) -> bool {
         button.checked_sub(1).and_then(|index| self.held.get(usize::from(index))).copied().unwrap_or(false)
     }
 }
@@ -212,6 +212,16 @@ impl GameState {
         if let Some(a) = self.audio.as_mut() {
             a.set_muted(on);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn init_silent_audio(&mut self) {
+        self.audio = Some(Audio::silent());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_audio_local_muted(&self) -> Option<bool> {
+        self.audio.as_ref().map(|a| a.is_local_muted())
     }
 
     /// Whether a Sound with this SoundId is still being played (self-test).
@@ -1125,41 +1135,76 @@ impl Game {
                 None => return,
             }
         };
-        let mine_server = self
-            .play
-            .as_ref()
-            .and_then(|s| s.character.as_ref().map(|c| c.humanoid));
-        let mine = |h: Ref, ed: &Game| -> bool {
+        let prev_active = self.play.as_ref().map_or(0, |s| s.active_client);
+        let target_client_for = |h: Ref, ed: &Game| -> Option<usize> {
+            let s = ed.play.as_ref()?;
             match side {
-                Side::Server => Some(h) == mine_server,
-                Side::Client => mine_server.and_then(|m| ed.client_of(m)) == Some(h),
+                Side::Server => s.client_of_humanoid(h),
+                Side::Client => {
+                    let mine = s.character.as_ref().map(|c| c.humanoid)?;
+                    (ed.client_of(mine) == Some(h)).then_some(s.active_client)
+                }
             }
         };
+        let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         for (r, cmd) in reqs.sounds {
-            let (server, client) = match side {
-                Side::Server => (Some(r), self.client_of(r)),
-                Side::Client => (self.server_of(r), Some(r)),
-            };
             if cmd == SoundCmd::PlayLocal {
                 // The client's own instance only (its copy of a server Sound
                 // plays the same asset there).
                 self.sound_command(None, Some(r), cmd);
                 continue;
             }
-            self.sound_command(server, client, cmd);
+            if side == Side::Server && client_count > 1 {
+                for idx in 0..client_count {
+                    self.swap_client(idx);
+                    let client = self.client_of(r);
+                    self.sound_command_inner(Some(r), client, cmd, idx == 0);
+                }
+                self.swap_client(prev_active);
+            } else {
+                let (server, client) = match side {
+                    Side::Server => (Some(r), self.client_of(r)),
+                    Side::Client => (self.server_of(r), Some(r)),
+                };
+                self.sound_command_inner(server, client, cmd, side == Side::Server || client_count <= 1);
+            }
         }
-        if let Some(s) = self.play.as_mut() {
-            s.game.removed_sounds.extend(reqs.removed_sounds);
+        if !reqs.removed_sounds.is_empty() {
+            if side == Side::Server && client_count > 1 {
+                for idx in 0..client_count {
+                    self.swap_client(idx);
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.removed_sounds.extend(reqs.removed_sounds.iter().cloned());
+                    }
+                }
+                self.swap_client(prev_active);
+            } else if let Some(s) = self.play.as_mut() {
+                s.game.removed_sounds.extend(reqs.removed_sounds);
+            }
         }
         for (r, t) in reqs.sound_seeks {
-            let (server, client) = match side {
-                Side::Server => (Some(r), self.client_of(r)),
-                Side::Client => (self.server_of(r), Some(r)),
-            };
-            self.seek_sound(server, client, t);
+            if side == Side::Server && client_count > 1 {
+                for idx in 0..client_count {
+                    self.swap_client(idx);
+                    let client = self.client_of(r);
+                    self.seek_sound(if idx == 0 { Some(r) } else { None }, client, t);
+                }
+                self.swap_client(prev_active);
+            } else {
+                let (server, client) = match side {
+                    Side::Server => (Some(r), self.client_of(r)),
+                    Side::Client => (self.server_of(r), Some(r)),
+                };
+                self.seek_sound(server, client, t);
+            }
         }
+        let server_authority = self.server_authority();
         for (h, target) in reqs.move_to {
-            if mine(h, self) {
+            if let Some(idx) = target_client_for(h, self) {
+                if side == Side::Client && server_authority {
+                    continue;
+                }
+                self.swap_client(idx);
                 if let Some(s) = self.play.as_mut() {
                     s.game.move_target = Some(target);
                 }
@@ -1170,8 +1215,14 @@ impl Game {
                 }
             }
         }
+        // (Server Authority: the client's Humanoid.Jump moves nothing; the
+        // server's Jump comes from the player's ControlState.)
         for h in reqs.jumps {
-            if mine(h, self) {
+            if let Some(idx) = target_client_for(h, self) {
+                if side == Side::Client && server_authority {
+                    continue;
+                }
+                self.swap_client(idx);
                 if let Some(s) = self.play.as_mut() {
                     s.game.jump = true;
                 }
@@ -1197,9 +1248,10 @@ impl Game {
             }
         }
         for (h, tool) in reqs.equip {
-            if !mine(h, self) {
+            let Some(idx) = target_client_for(h, self) else {
                 continue;
-            }
+            };
+            self.swap_client(idx);
             if side == Side::Client {
                 match tool {
                     Some(t) if self.server_of(t).is_none() => {
@@ -1233,34 +1285,44 @@ impl Game {
             }
         }
         for (h, state) in reqs.change_state {
-            if mine(h, self) {
-                if let Some(s) = self.play.as_mut() {
-                    s.game.forced_state = Some(state);
-                }
-            }
-        }
-        for (seat, h) in reqs.sits {
-            if mine(h, self) {
-                let seat = match side {
-                    Side::Client => self.server_of(seat),
-                    Side::Server => Some(seat),
-                };
-                if let Some(s) = self.play.as_mut() {
-                    s.game.sit_on = seat;
-                }
-            }
-        }
-        for (h, state, on) in reqs.state_enabled {
-            if mine(h, self) {
-                if let Some(s) = self.play.as_mut() {
-                    if on {
-                        s.game.states_off.remove(&state);
-                    } else {
-                        s.game.states_off.insert(state);
+            if let Some(idx) = target_client_for(h, self) {
+                if !(side == Side::Client && server_authority) {
+                    self.swap_client(idx);
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.forced_state = Some(state);
                     }
                 }
             }
         }
+        for (seat, h) in reqs.sits {
+            if let Some(idx) = target_client_for(h, self) {
+                if !(side == Side::Client && server_authority) {
+                    self.swap_client(idx);
+                    let seat = match side {
+                        Side::Client => self.server_of(seat),
+                        Side::Server => Some(seat),
+                    };
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.sit_on = seat;
+                    }
+                }
+            }
+        }
+        for (h, state, on) in reqs.state_enabled {
+            if let Some(idx) = target_client_for(h, self) {
+                if !(side == Side::Client && server_authority) {
+                    self.swap_client(idx);
+                    if let Some(s) = self.play.as_mut() {
+                        if on {
+                            s.game.states_off.remove(&state);
+                        } else {
+                            s.game.states_off.insert(state);
+                        }
+                    }
+                }
+            }
+        }
+        self.swap_client(prev_active);
     }
 
     /// The part an NPC Humanoid moves with.
@@ -1763,7 +1825,83 @@ impl Game {
             .map(|r| (&self.doc, r))
     }
 
+    /// Whether the currently active client slot should output audible audio.
+    /// In single-client Play Solo / Run mode this is always true; in multi-client
+    /// only the currently focused/viewed client is audible so N clients never
+    /// layer N copies of the game's audio simultaneously.
+    pub(super) fn active_client_audible(&self) -> bool {
+        let Some(s) = self.play.as_ref() else { return true };
+        if s.client_count <= 1 {
+            true
+        } else if s.multi_window {
+            s.focused_client == Some(s.active_client)
+        } else {
+            s.showing == Side::Client && s.active_client == s.viewed_client
+        }
+    }
+
+    /// Updates per-client local mute across all client slots so only the focused
+    /// / viewed client outputs audio (and Server view in multi-client is silent).
+    pub(crate) fn sync_audio_mutes(&mut self) {
+        let Some(s) = self.play.as_mut() else { return };
+        let multi = s.multi_client || s.client_count > 1;
+        let multi_window = s.multi_window;
+        let focused = s.focused_client;
+        let showing_client = s.showing == Side::Client;
+        let active_idx = s.active_client;
+        let viewed_idx = s.viewed_client;
+        let is_audible = |idx: usize| -> bool {
+            if !multi {
+                true
+            } else if multi_window {
+                focused == Some(idx)
+            } else {
+                showing_client && idx == viewed_idx
+            }
+        };
+        if let Some(a) = s.game.audio.as_mut() {
+            a.set_local_muted(!is_audible(active_idx));
+        }
+        for (idx, slot) in s.client_slots.iter_mut().enumerate() {
+            if let Some(slot) = slot.as_mut() {
+                if let Some(a) = slot.game.audio.as_mut() {
+                    a.set_local_muted(!is_audible(idx));
+                }
+            }
+        }
+    }
+
+    /// Camera position and right axis for 3D audio attenuation/panning of the
+    /// active client (uses that client's own `Workspace.CurrentCamera` so parked
+    /// clients attenuate against their own camera, not the viewed client's).
+    fn active_client_cam_pos_right(&self) -> (Vec3, Vec3) {
+        if let Some(s) = self.play.as_ref().filter(|s| s.client_count > 1) {
+            if let Some(cd) = s.other_doc.as_ref() {
+                if let Some(ws) = cd.workspace() {
+                    let cam = match cd.prop(ws, "CurrentCamera") {
+                        Some(Variant::Ref(r)) if cd.exists(r) => Some(r),
+                        _ => cd.find_child(ws, "Camera"),
+                    };
+                    if let Some(xf) = cam.and_then(|c| rustudio_render::scene::xform_of(cd, c)) {
+                        return (xf.pos, xf.rot.x_axis);
+                    }
+                }
+            }
+        }
+        (self.cam.pos, self.cam.right())
+    }
+
     fn sound_command(&mut self, server: Option<Ref>, client: Option<Ref>, cmd: SoundCmd) {
+        self.sound_command_inner(server, client, cmd, true);
+    }
+
+    fn sound_command_inner(
+        &mut self,
+        server: Option<Ref>,
+        client: Option<Ref>,
+        cmd: SoundCmd,
+        update_server: bool,
+    ) {
         // Keyed by the server Sound when there is one: a Sound made and
         // played on the server in one frame has no client copy yet, and a
         // later Stop (after replication) must reach the same track.
@@ -1797,7 +1935,8 @@ impl Game {
         // The other side's view of the same Sound (the side that asked has
         // set its own in the runtime).
         let stopped = cmd == SoundCmd::Stop;
-        self.set_sound_info(server, client, |inp, r| match cmd {
+        let info_server = server.filter(|_| update_server);
+        self.set_sound_info(info_server, client, |inp, r| match cmd {
             SoundCmd::Play | SoundCmd::Resume => {
                 inp.sound_playing.insert(r);
                 inp.sound_paused.remove(&r);
@@ -1909,17 +2048,20 @@ impl Game {
         }
         match self.sound_bytes(&id) {
             rustudio_core::assets::Fetch::Ready(bytes) => {
+                let (cam_pos, cam_right) = self.active_client_cam_pos_right();
                 let graph = self.sound_doc(server, client).map(|(d, r)| {
                     rustudio_engine::audio_scene::settings(
                         d,
                         r,
-                        self.cam.pos,
-                        self.cam.right(),
+                        cam_pos,
+                        cam_right,
                         self.audio_listener(),
                     )
                 });
+                let audible = self.active_client_audible();
                 let Some(s) = self.play.as_mut() else { return };
                 let audio = s.game.audio.get_or_insert_with(Audio::new);
+                audio.set_local_muted(!audible);
                 let len = audio.length_cached(&bytes);
                 if let Some((groups, settings)) = graph {
                     audio.configure(key, groups, settings);
@@ -1985,11 +2127,13 @@ impl Game {
             use rustudio_core::assets::Fetch;
             match self.sound_bytes(&sound.id) {
                 Fetch::Ready(bytes) => {
+                    let audible = self.active_client_audible();
                     let Some(s) = self.play.as_mut() else { return };
                     s.game.local_plays += 1;
                     let key = sound_key(sound.source)
                         ^ (s.game.local_plays.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
                     let audio = s.game.audio.get_or_insert_with(Audio::new);
+                    audio.set_local_muted(!audible);
                     audio.configure(key, sound.groups, sound.settings);
                     if audio.play(key, bytes, sound.volume, sound.speed, false, sound.position, sound.region).is_ok() {
                         s.game.tracks.insert(key, Track {
@@ -2176,6 +2320,25 @@ impl Game {
             });
         }
 
+        let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
+        let viewed_client = self.play.as_ref().map_or(0, |s| s.viewed_client);
+        if client_count <= 1 {
+            self.game_tick_end_client(now, true);
+        } else {
+            for idx in 0..client_count {
+                self.swap_client(idx);
+                self.game_tick_end_client(now, idx == 0);
+            }
+            self.swap_client(viewed_client);
+        }
+    }
+
+    fn game_tick_end_client(&mut self, now: f64, update_server: bool) {
+        let audible = self.active_client_audible();
+        if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
+            a.set_local_muted(!audible);
+        }
+
         // A Sound taken out of the game (Destroy, Debris, Parent = nil)
         // stops, as in Roblox: Place A removes each SoundBank clip with Debris.
         let gone: Vec<u64> = self
@@ -2227,7 +2390,7 @@ impl Game {
         }
 
         // Ended / DidLoop, playback position and 3D volume.
-        let cam = self.cam.pos;
+        let (cam, cam_right) = self.active_client_cam_pos_right();
         let (done, looped) = match self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
             Some(a) => (a.poll_finished(), a.looped_since_poll()),
             None => (Vec::new(), Vec::new()),
@@ -2247,19 +2410,20 @@ impl Game {
                 }
                 continue;
             }
+            let srv = server.filter(|_| update_server);
             // Studio, at the end of a sound that isn't looped: Playing and
             // IsPlaying false, IsPaused true, TimePosition 0, all already so
             // when Ended runs (once, on each side); no Changed signal.
-            self.set_sound_info(server, client, |inp, r| {
+            self.set_sound_info(srv, client, |inp, r| {
                 inp.sound_playing.remove(&r);
                 inp.sound_paused.remove(&r);
                 inp.sound_pos.insert(r, 0.0);
             });
-            self.set_sound_doc(server, client, |i| {
+            self.set_sound_doc(srv, client, |i| {
                 i.properties.insert(ustr("Playing"), Variant::Bool(false));
                 i.properties.insert(ustr("TimePosition"), Variant::Float64(0.0));
             });
-            self.fire_sound_event(server, client, "Ended", &id, None);
+            self.fire_sound_event(srv, client, "Ended", &id, None);
         }
         for (k, count) in looped {
             let Some((server, client, id)) = self
@@ -2271,7 +2435,7 @@ impl Game {
             else {
                 continue;
             };
-            self.fire_sound_event(server, client, "DidLoop", &id, Some(count));
+            self.fire_sound_event(server.filter(|_| update_server), client, "DidLoop", &id, Some(count));
         }
         let tracks: Vec<(u64, Option<Ref>, Option<Ref>, bool)> = self
             .play
@@ -2300,7 +2464,7 @@ impl Game {
                     .and_then(|s| s.game.audio.as_ref())
                     .map(|a| a.position(k))
                     .unwrap_or(0.0);
-                self.set_sound_info(server, client, |inp, r| {
+                self.set_sound_info(server.filter(|_| update_server), client, |inp, r| {
                     inp.sound_pos.insert(r, pos);
                 });
             }
@@ -2309,7 +2473,7 @@ impl Game {
                     f32_prop(d, r, "Volume", 0.5).clamp(0., 10.),
                     f32_prop(d, r, "PlaybackSpeed", 1.),
                     matches!(d.prop(r, "Looped"), Some(Variant::Bool(true))),
-                    rustudio_engine::audio_scene::settings(d, r, cam, self.cam.right(), self.audio_listener()),
+                    rustudio_engine::audio_scene::settings(d, r, cam, cam_right, self.audio_listener()),
                 )
             });
             if let (Some((vol, speed, looped, (groups, settings))), Some(a)) = (
@@ -2381,6 +2545,8 @@ impl Game {
             .map(|i| i.referent())
             .filter(|r| !queued.contains(r))
             .collect();
+        let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
+        let prev_active = self.play.as_ref().map_or(0, |s| s.active_client);
         for r in sounds {
             if self
                 .doc
@@ -2391,16 +2557,42 @@ impl Game {
                     .find_child(self.doc.dom.root_ref(), "SoundService")
                     .is_some_and(|s| self.doc.is_ancestor(s, r))
             {
-                let client = self.client_of(r);
-                self.sound_command(Some(r), client, SoundCmd::Play);
-                self.set_sound_info(Some(r), client, |inp, x| {
-                    inp.sound_playing.insert(x);
-                });
+                if client_count <= 1 {
+                    let client = self.client_of(r);
+                    self.sound_command(Some(r), client, SoundCmd::Play);
+                    self.set_sound_info(Some(r), client, |inp, x| {
+                        inp.sound_playing.insert(x);
+                    });
+                } else {
+                    for idx in 0..client_count {
+                        self.swap_client(idx);
+                        let client = self.client_of(r);
+                        let srv = (idx == 0).then_some(r);
+                        self.sound_command_inner(Some(r), client, SoundCmd::Play, idx == 0);
+                        self.set_sound_info(srv, client, |inp, x| {
+                            inp.sound_playing.insert(x);
+                        });
+                    }
+                    self.swap_client(prev_active);
+                }
             }
         }
     }
 
     pub(super) fn stop_all_sounds(&mut self) {
+        if let Some(s) = self.play.as_mut() {
+            if let Some(a) = s.game.audio.as_mut() {
+                a.stop_all();
+            }
+            for slot in s.client_slots.iter_mut().flatten() {
+                if let Some(a) = slot.game.audio.as_mut() {
+                    a.stop_all();
+                }
+            }
+        }
+    }
+
+    pub(super) fn stop_active_client_sounds(&mut self) {
         if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
             a.stop_all();
         }
@@ -3019,7 +3211,7 @@ impl Game {
 }
 
 /// Studio's "Disconnected" dialog after Player:Kick.
-fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
+pub(crate) fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
     painter.rect_filled(rect, 0.0, Color32::from_black_alpha(110));
     let body = if msg.is_empty() {
         "You have been kicked by this experience or its moderators.".to_string()

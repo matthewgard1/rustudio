@@ -653,6 +653,7 @@ fn begin_run(lua: &Lua) -> mlua::Result<()> {
         }
         match compile_script(lua, r, &shared).and_then(|f| lua.create_thread(f)) {
             Ok(th) => {
+                crate::runtime::security::set_script(lua, &th, Some(r));
                 resume(lua, &th, vec![]);
                 if let Some(run) = st(lua)?.run.as_mut() {
                     run.threads.push(th);

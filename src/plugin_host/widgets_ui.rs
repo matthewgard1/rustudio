@@ -2218,7 +2218,7 @@ impl Editor {
             if oc.length_squared() - along * along > b.w * b.w || along < -b.w {
                 continue;
             }
-            if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+            if let Some((t, _)) = self.ray_part(ray, sp) {
                 if t > 0.0 && best.is_none_or(|(bt, _)| t < bt) {
                     best = Some((t, sp.r));
                 }

@@ -361,26 +361,37 @@ fn prepare_and_run(
     }
     let _ = tx.send(LiveEvent::Identity(session.profile.id));
     let _ = tx.send(LiveEvent::Stage(JoinStage::Matchmaking));
-    let joined = Matchmaker::new(&session)
-        .join_with_progress(
-            universe,
-            place,
-            LiveJoinConsent::user_requested_live_join(),
-            PollBudget::default(),
-            &mut |attempt, message| {
-                if attempt > 1 {
-                    let _ = tx.send(LiveEvent::Waiting(attempt, message.to_string()));
-                }
-            },
-        )
-        .map_err(|error| match error {
-            NetError::Http { status, .. } => {
-                NetError::Other(format!("Team Create request returned HTTP {status}"))
+    let joined = match Matchmaker::new(&session).join_with_progress_cancel(
+        universe,
+        place,
+        LiveJoinConsent::user_requested_live_join(),
+        PollBudget::default(),
+        &cancel,
+        &mut |attempt, message| {
+            if attempt > 1 {
+                let _ = tx.send(LiveEvent::Waiting(attempt, message.to_string()));
             }
-            NetError::CannotCollaborate(reason) => NetError::Other(reason),
-            NetError::MatchmakerTimeout => NetError::MatchmakerTimeout,
-            _ => NetError::Other("Roblox could not prepare this Team Create session".into()),
-        })?;
+        },
+    ) {
+        Ok(joined) => joined,
+        Err(_) if cancel.load(Ordering::Acquire) => return Ok(()),
+        Err(error) => {
+            return Err(match error {
+                NetError::Http { status, .. } => {
+                    NetError::Other(format!("Team Create request returned HTTP {status}"))
+                }
+                NetError::CannotCollaborate(reason) => NetError::Other(reason),
+                NetError::MatchmakerTimeout(detail) => NetError::MatchmakerTimeout(detail),
+                NetError::Other(reason) if reason.starts_with("matchmaker status ") => {
+                    NetError::Other(reason)
+                }
+                other => {
+                    log::warn!("Team Create matchmaker failed (place={place}): {other}");
+                    NetError::Other("Roblox could not prepare this Team Create session".into())
+                }
+            });
+        }
+    };
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
