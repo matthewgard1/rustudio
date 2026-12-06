@@ -558,13 +558,11 @@ impl Store {
 
 #[cfg(target_arch = "wasm32")]
 async fn ensure_web_rbx_asset(id: u64) -> Result<Arc<Vec<u8>>, String> {
-    if let Some(b) = rustudio_core::studio_vfs::read_rbx_asset(id) {
-        return Ok(b);
-    }
-    let url = format!("./rbx-assets/{id}.bin");
-    let bytes = Arc::new(rustudio_core::studio_vfs::fetch_url_bytes(&url).await?);
-    rustudio_core::studio_vfs::insert_rbx_asset(id, bytes.clone());
-    Ok(bytes)
+    // Material packs and their child maps use the same bundled, manifest,
+    // and browser transport paths as other content IDs.
+    rustudio_core::assets::prefetch_content_async(&format!("rbxassetid://{id}")).await?;
+    rustudio_core::studio_vfs::read_rbx_asset(id)
+        .ok_or_else(|| format!("Material asset {id} did not reach the cache"))
 }
 
 #[cfg(target_arch = "wasm32")]
