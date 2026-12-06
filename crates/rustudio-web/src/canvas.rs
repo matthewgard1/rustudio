@@ -98,9 +98,9 @@ pub async fn mount_canvas(
     let runner = eframe::WebRunner::new();
     if let Err(error) = runner
         .start(
-            canvas,
+            canvas.clone(),
             options,
-            Box::new(|cc| Ok(Box::new(WebPlayer::new(cc, false, false, false)))),
+            Box::new(move |cc| Ok(Box::new(WebPlayer::new(cc, canvas, false, false, false)))),
         )
         .await
     {

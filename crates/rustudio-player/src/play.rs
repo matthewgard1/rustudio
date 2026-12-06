@@ -702,6 +702,13 @@ impl Game {
         self.play.is_some()
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn waiting_for_initial_player(&self) -> bool {
+        self.play
+            .as_ref()
+            .is_some_and(|p| p.join_pending.is_some() || p.initial_spawn_frames.is_some())
+    }
+
     /// The edit document Play keeps while it runs (the plugin host's).
     /// The edit document Play keeps aside while it runs.
     pub fn play_saved_doc(&self) -> Option<&Document> {

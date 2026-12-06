@@ -13,8 +13,10 @@ use wasm_bindgen::JsCast as _;
 pub struct WebPlayer {
     game: Game,
     context: egui::Context,
+    canvas: web_sys::HtmlCanvasElement,
     pending_file: Option<Receiver<Result<Document, String>>>,
     start_demo: bool,
+    first_frame_ready: bool,
     last_frame: Instant,
     started: Instant,
 }
@@ -22,6 +24,7 @@ pub struct WebPlayer {
 impl WebPlayer {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
+        canvas: web_sys::HtmlCanvasElement,
         demo: bool,
         castle: bool,
         show_core_gui: bool,
@@ -45,8 +48,10 @@ impl WebPlayer {
         Self {
             game,
             context: cc.egui_ctx.clone(),
+            canvas,
             pending_file: None,
             start_demo: demo || castle,
+            first_frame_ready: false,
             last_frame: started,
             started,
         }
@@ -98,26 +103,30 @@ impl WebPlayer {
         }
         self.game.start_play(RunMode::Play, &mut (), false, None);
         let playing = self.game.is_playing();
-        if rustudio_core::studio_vfs::canvas_host() {
-            return playing;
-        }
-        if let Some(picker) = player_element("rsw_player_picker") {
-            let _ = picker.toggle_attribute_with_force("hidden", playing);
-        }
-        if playing {
-            if let Some(canvas) = player_element("rustudio_canvas")
-                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
-            {
-                let _ = canvas.focus();
+        self.first_frame_ready = false;
+        if !rustudio_core::studio_vfs::canvas_host() && !playing {
+            if let Some(picker) = player_element("rsw_player_picker") {
+                let _ = picker.remove_attribute("hidden");
             }
-            player_message("");
-        } else {
             player_message("Could not start the game.");
         }
         playing
     }
 
+    fn signal_first_frame(&self) {
+        let _ = self.canvas.set_attribute("data-place-player-ready", "");
+        if !rustudio_core::studio_vfs::canvas_host() {
+            if let Some(picker) = player_element("rsw_player_picker") {
+                let _ = picker.set_attribute("hidden", "");
+            }
+            let _ = self.canvas.focus();
+            player_message("");
+        }
+    }
+
     pub fn stop(&mut self) {
+        self.first_frame_ready = false;
+        let _ = self.canvas.remove_attribute("data-place-player-ready");
         if self.game.is_playing() {
             self.game.stop_play(&mut ());
         }
@@ -184,10 +193,15 @@ impl eframe::App for WebPlayer {
         } else {
             self.poll_place(&ctx)
         };
+        let was_ready = self.first_frame_ready;
         if self.game.is_playing() && new_place.is_none() {
+            // The spawn can run after the client camera scripts in this tick.
+            // Give those scripts a tick with the joined player's camera subject.
+            let client_camera_tick = !self.game.waiting_for_initial_player();
             self.game
                 .play_tick(&ctx, self.game.play_step(dt), &mut (), true, false);
             self.game.game_keys(&ctx, true);
+            self.first_frame_ready |= client_camera_tick;
         }
 
         egui::CentralPanel::default()
@@ -202,11 +216,14 @@ impl eframe::App for WebPlayer {
                     self.game.frame_all();
                     self.start_play();
                 }
-                if self.game.is_playing() {
+                if self.game.is_playing() && self.first_frame_ready {
                     self.game.player_viewport(ui, self.started);
                     rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(
                         &ctx, rect,
                     );
+                    if !was_ready {
+                        self.signal_first_frame();
+                    }
                 }
             });
 

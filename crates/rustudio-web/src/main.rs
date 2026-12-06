@@ -274,14 +274,16 @@ fn main() {
 
         let start_result = eframe::WebRunner::new()
             .start(
-                canvas,
+                canvas.clone(),
                 web_options,
                 Box::new(move |cc| {
                     #[cfg(feature = "editor")]
                     if !play_only {
                         return Ok(Box::new(rustudio::app::RustudioApp::new_web(cc, demo || castle)));
                     }
-                    Ok(Box::new(player::WebPlayer::new(cc, demo, castle, show_player_core_gui)))
+                    Ok(Box::new(player::WebPlayer::new(
+                        cc, canvas, demo, castle, show_player_core_gui,
+                    )))
                 }),
             )
             .await;
