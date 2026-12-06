@@ -101,6 +101,10 @@ pub fn cache_dir() -> PathBuf {
 /// session is waited for. Read on every call so a harness or a test can
 /// toggle it; the launcher sets it before the player starts.
 pub fn offline() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    if crate::studio_vfs::canvas_host() {
+        return true;
+    }
     std::env::var_os("RUSTUDIO_OFFLINE").is_some_and(|v| v == "1")
 }
 
@@ -1248,6 +1252,8 @@ fn wasm_queue_fetch(
 
             let result = if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
                 Ok(())
+            } else if crate::studio_vfs::canvas_host() {
+                Err(format!("The canvas host did not supply asset {}", a.id))
             } else {
                 let mut local_bytes = None;
                 if a.version.is_none() {

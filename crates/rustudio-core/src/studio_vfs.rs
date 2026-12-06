@@ -550,6 +550,10 @@ pub fn read_uri(id: &str) -> Option<Arc<Vec<u8>>> {
 
 /// Looks up a bundled or dynamically fetched `rbxassetid://<id>` binary.
 pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(asset) = CANVAS_ASSETS.with(|assets| assets.borrow().as_ref()?.get(&id).cloned()) {
+        return Some(asset);
+    }
     if let Ok(m) = RBX_DYNAMIC.lock() {
         if let Some(v) = m.get(id) {
             return Some(v);
@@ -560,6 +564,23 @@ pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
     }
     let b = BUNDLE.read().ok()?;
     b.files.get(&format!("rbx/{id}.bin")).cloned()
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static CANVAS_ASSETS: std::cell::RefCell<Option<HashMap<u64, Arc<Vec<u8>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs the caller-supplied assets for the current direct canvas session.
+#[cfg(target_arch = "wasm32")]
+pub fn set_canvas_assets(assets: HashMap<u64, Arc<Vec<u8>>>) {
+    CANVAS_ASSETS.with(|current| current.replace(Some(assets)));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn canvas_host() -> bool {
+    CANVAS_ASSETS.with(|assets| assets.borrow().is_some())
 }
 
 /// Stores a dynamically fetched `rbxassetid://<id>` binary in memory.
@@ -672,6 +693,9 @@ pub async fn sleep_ms(ms: u32) {
 /// reuses that in-flight promise so the asset pack downloads in parallel with WASM.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+    if canvas_host() {
+        return Err(format!("The canvas host did not supply {url}"));
+    }
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen_futures::JsFuture;
 

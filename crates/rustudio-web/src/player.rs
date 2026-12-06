@@ -12,6 +12,7 @@ use wasm_bindgen::JsCast as _;
 
 pub struct WebPlayer {
     game: Game,
+    context: egui::Context,
     pending_file: Option<Receiver<Result<Document, String>>>,
     start_demo: bool,
     last_frame: Instant,
@@ -43,6 +44,7 @@ impl WebPlayer {
         let started = Instant::now();
         Self {
             game,
+            context: cc.egui_ctx.clone(),
             pending_file: None,
             start_demo: demo || castle,
             last_frame: started,
@@ -90,10 +92,15 @@ impl WebPlayer {
         }
     }
 
-    fn start_play(&mut self) {
-        rustudio_core::assets::set_place_asset_paths(bundle_paths());
+    fn start_play(&mut self) -> bool {
+        if !rustudio_core::studio_vfs::canvas_host() {
+            rustudio_core::assets::set_place_asset_paths(bundle_paths());
+        }
         self.game.start_play(RunMode::Play, &mut (), false, None);
         let playing = self.game.is_playing();
+        if rustudio_core::studio_vfs::canvas_host() {
+            return playing;
+        }
         if let Some(picker) = player_element("rsw_player_picker") {
             let _ = picker.toggle_attribute_with_force("hidden", playing);
         }
@@ -107,10 +114,46 @@ impl WebPlayer {
         } else {
             player_message("Could not start the game.");
         }
+        playing
+    }
+
+    pub fn stop(&mut self) {
+        if self.game.is_playing() {
+            self.game.stop_play(&mut ());
+        }
+    }
+
+    pub fn load_document(&mut self, doc: Document) -> bool {
+        self.stop();
+        if rustudio_core::studio_vfs::canvas_host() {
+            // A reused canvas can open unrelated places using the same asset IDs.
+            let mut game = Game::new(self.game.render_state.clone());
+            game.show_core_gui = self.game.show_core_gui;
+            game.viewport_rect = self.game.viewport_rect;
+            game.view_panel = self.game.view_panel;
+            self.game = game;
+        }
+        log::info!(
+            "Opened {} ({} instances)",
+            doc.title,
+            doc.dom.descendants().count()
+        );
+        self.game.doc = doc;
+        self.game.scene = Default::default();
+        if !self.game.use_saved_camera() {
+            self.game.frame_all();
+        }
+        let playing = self.start_play();
+        self.context.request_repaint();
+        playing
     }
 }
 
 impl eframe::App for WebPlayer {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if self.game.play_game_input() {
             if ctx.memory(|m| m.focused().is_none()) {
@@ -136,7 +179,11 @@ impl eframe::App for WebPlayer {
         self.game.frame_no += 1;
         self.game.poll_assets();
 
-        let new_place = self.poll_place(&ctx);
+        let new_place = if rustudio_core::studio_vfs::canvas_host() {
+            None
+        } else {
+            self.poll_place(&ctx)
+        };
         if self.game.is_playing() && new_place.is_none() {
             self.game
                 .play_tick(&ctx, self.game.play_step(dt), &mut (), true, false);
@@ -150,20 +197,7 @@ impl eframe::App for WebPlayer {
                 self.game.viewport_rect = rect;
                 self.game.view_panel = rect;
                 if let Some(doc) = new_place {
-                    if self.game.is_playing() {
-                        self.game.stop_play(&mut ());
-                    }
-                    log::info!(
-                        "Opened {} ({} instances)",
-                        doc.title,
-                        doc.dom.descendants().count()
-                    );
-                    self.game.doc = doc;
-                    self.game.scene = Default::default();
-                    if !self.game.use_saved_camera() {
-                        self.game.frame_all();
-                    }
-                    self.start_play();
+                    self.load_document(doc);
                 } else if std::mem::take(&mut self.start_demo) {
                     self.game.frame_all();
                     self.start_play();

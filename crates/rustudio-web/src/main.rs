@@ -6,6 +6,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod player;
+#[cfg(target_arch = "wasm32")]
+mod canvas;
 
 #[cfg(target_arch = "wasm32")]
 static WASM_MAIN_STARTED: std::sync::atomic::AtomicBool =
@@ -69,6 +71,14 @@ fn main() {
     WASM_MAIN_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
 
     console_error_panic_hook::set_once();
+    eframe::WebLogger::init(log::LevelFilter::Info).ok();
+    if web_sys::window()
+        .and_then(|window| js_sys::Reflect::get(&window, &"__rswCanvasHost".into()).ok())
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+    {
+        return;
+    }
     // Also surface panics in #loading_overlay (creating one if startup already
     // finished and removed the boot overlay) so panics never leave a silent black canvas.
     let prev_hook = std::panic::take_hook();
@@ -89,7 +99,6 @@ fn main() {
             }
         }
     }));
-    eframe::WebLogger::init(log::LevelFilter::Info).ok();
     rustudio_core::log::record_boot(
         env!("CARGO_PKG_VERSION"),
         option_env!("RUSTUDIO_GIT_SHA").or(option_env!("RUSTUDIO_GIT")),
